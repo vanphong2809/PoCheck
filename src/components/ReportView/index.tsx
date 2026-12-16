@@ -202,6 +202,53 @@ export function ReportView({
         </div>
       </div>
 
+      {/* Real Scan Telemetry Strip (Transparent proof of work across files, LOC, OSV, and layer timings) */}
+      {report.telemetry && (
+        <div className="rounded-xl px-4 py-3 bg-obsidian/80 border border-borderSubtle flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono text-gray-400">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span>
+              <strong className="text-emerald-400">
+                {report.telemetry.totalLinesScanned.toLocaleString("en-US")}
+              </strong>{" "}
+              dòng đã đọc ({(report.telemetry.totalBytesRead / 1024).toFixed(1)} KB RAM)
+            </span>
+            <span>•</span>
+            <span>
+              <strong className="text-gray-200">{report.telemetry.scannedCodeFiles}</strong> file
+              code/script +{" "}
+              <strong className="text-gray-200">
+                {report.telemetry.scannedConfigAndDocFiles}
+              </strong>{" "}
+              config/doc +{" "}
+              <strong className="text-gray-200">{report.telemetry.binaryFiles}</strong> binary
+              {report.telemetry.skippedLockOrMapFiles > 0
+                ? ` (${report.telemetry.skippedLockOrMapFiles} lockfile chỉ soi URL)`
+                : ""}
+            </span>
+            <span>•</span>
+            <span>
+              OSV đã tra:{" "}
+              <strong className="text-blue-300">{report.telemetry.osvPackagesQueried}</strong> gói
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {report.telemetry.usedAiFallback && (
+              <span
+                title={report.telemetry.aiFallbackReason}
+                className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30"
+              >
+                AI Fallback → Code Engine
+              </span>
+            )}
+            <span className="text-gray-500">
+              L1 {report.telemetry.layer1Ms}ms • L2 {report.telemetry.layer2Ms}ms • L3{" "}
+              {report.telemetry.layer3Ms}ms (Tổng {report.telemetry.totalMs}ms)
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Executive Summary Card (README vs Reality — works for BOTH Gemini AI & Deterministic Code Engine) */}
       <div className="glass-card rounded-2xl p-5 border border-blue-500/25 bg-gradient-to-r from-blue-950/20 via-surface to-surface">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">

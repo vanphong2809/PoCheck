@@ -116,11 +116,13 @@ export async function extractTarGzBufferToVirtualRepo(
 
       const relativePath = pathCheck.relativePath;
 
-      // Skip heavy dependency folders if accidentally committed, BUT NEVER skip .git/hooks or dist/test!
+      // Skip heavy dependency folders if accidentally committed, BUT NEVER skip .git/hooks, .git/config or dist/test!
       if (
         relativePath.startsWith("node_modules/") ||
         relativePath.includes("/node_modules/") ||
-        (relativePath.startsWith(".git/") && !relativePath.startsWith(".git/hooks/"))
+        (relativePath.startsWith(".git/") &&
+          !relativePath.startsWith(".git/hooks/") &&
+          relativePath !== ".git/config")
       ) {
         stream.resume();
         next();

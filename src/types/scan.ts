@@ -129,6 +129,23 @@ export interface PurposeAnalysis {
   confidence: string;
 }
 
+export interface ScanTelemetry {
+  totalFiles: number;
+  scannedCodeFiles: number;
+  scannedConfigAndDocFiles: number;
+  binaryFiles: number;
+  skippedLockOrMapFiles: number;
+  totalLinesScanned: number;
+  totalBytesRead: number;
+  osvPackagesQueried: number;
+  layer1Ms: number;
+  layer2Ms: number;
+  layer3Ms: number;
+  totalMs: number;
+  usedAiFallback: boolean;
+  aiFallbackReason?: string;
+}
+
 export interface ScanReport {
   id: string;
   repo: string;
@@ -149,6 +166,7 @@ export interface ScanReport {
   tree: FileTreeItem[];
   deps: DependencyAuditItem[];
   dockerCommand?: string;
+  telemetry?: ScanTelemetry;
 }
 
 export interface ScanHistoryItem {

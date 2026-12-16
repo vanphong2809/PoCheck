@@ -93,6 +93,7 @@ async function fetchJsonSafe<T>(url: string, headers: Record<string, string>): P
   data?: T;
   linkHeader?: string | null;
   rateLimited?: boolean;
+  linkHeader?: string;
 }> {
   const res = await fetch(url, { headers, cache: "no-store" });
   const remaining = res.headers.get("x-ratelimit-remaining");
@@ -104,6 +105,7 @@ async function fetchJsonSafe<T>(url: string, headers: Record<string, string>): P
     return { ok: false, status: res.status, linkHeader };
   }
   const data = (await res.json()) as T;
+<<<<<<< HEAD
   return { ok: true, status: res.status, data, linkHeader };
 }
 
@@ -124,6 +126,34 @@ export function parseTotalCountFromLinkHeader(
     }
   }
   return fallbackCount;
+=======
+  return {
+    ok: true,
+    status: res.status,
+    data,
+    linkHeader: res.headers.get("link") ?? undefined,
+  };
+}
+
+/**
+ * Parse total item count from GitHub pagination `Link` header when called with `per_page=1`.
+ * Example: `<https://api.github.com/repositories/1/commits?sha=main&per_page=1&page=482>; rel="last"` -> 482
+ */
+export function parseTotalCountFromLinkHeader(
+  linkHeader: string | undefined,
+  firstPageLength: number
+): number {
+  if (linkHeader) {
+    const lastMatch = /[?&]page=(\d+)[^>]*>;\s*rel="last"/i.exec(linkHeader);
+    if (lastMatch) {
+      const parsed = Number.parseInt(lastMatch[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  return firstPageLength;
+>>>>>>> 293370d (update)
 }
 
 interface GitHubRepoApiResponse {
@@ -185,7 +215,7 @@ export async function fetchGitHubMetadata(
   const repoData = repoRes.data;
   const branch = target.branch || repoData.default_branch || "main";
 
-  // Parallel fetch owner account age + recent commits + optional Fork Diff
+  // Parallel fetch owner account age + exact total commit count (via per_page=1 + Link header) + optional Fork Diff
   const [userRes, commitsRes, compareRes] = await Promise.all([
     fetchJsonSafe<GitHubUserApiResponse>(
       `https://api.github.com/users/${encodeURIComponent(target.owner)}`,
@@ -202,7 +232,7 @@ export async function fetchGitHubMetadata(
           )}...${encodeURIComponent(target.owner)}:${encodeURIComponent(branch)}`,
           headers
         )
-      : Promise.resolve({ ok: false, status: 0, data: undefined }),
+      : Promise.resolve({ ok: false, status: 0, data: undefined, linkHeader: undefined }),
   ]);
 
   let ownerAccountAgeDays: number | undefined;

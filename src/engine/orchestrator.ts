@@ -1,3 +1,4 @@
+import path from "node:path";
 import { getActiveModelLabel } from "@/config/defaultRulesConfig";
 import {
   fetchGitHubMetadata,
@@ -10,6 +11,10 @@ import {
   runDependencyAudit,
   type DependencyAuditOptions,
 } from "@/engine/layer2/dependencyAudit";
+import {
+  IGNORED_LOCKFILE_BASENAMES,
+  isScannableCodeOrScript,
+} from "@/engine/layer2/scannableFiles";
 import { adjudicateFindings } from "@/engine/layer3/adjudicator";
 import type { GeminiAdjudicationOptions } from "@/engine/layer3/geminiAdjudicator";
 import { computeRiskScore } from "@/engine/scoring/riskScorer";
@@ -21,6 +26,7 @@ import type {
   PipelineLogEntry,
   ScanReport,
   ScanSettings,
+  ScanTelemetry,
 } from "@/types/scan";
 
 export type ScanStreamEvent =
@@ -157,35 +163,71 @@ export async function runScanOnVirtualRepo(
   options: OrchestratorOptions = {}
 ): Promise<ScanReport> {
   const emit = options.onEvent ?? (() => {});
+  const tPipelineStart = performance.now();
+
+  // Compute exact file & line coverage metrics across VirtualRepo
+  let scannedCodeFiles = 0;
+  let scannedConfigAndDocFiles = 0;
+  let binaryFiles = 0;
+  let skippedLockOrMapFiles = 0;
+  let totalLinesScanned = 0;
+
+  for (const f of repo.files) {
+    if (f.isBinary) {
+      binaryFiles++;
+      continue;
+    }
+    const lowerBase = path.basename(f.path).toLowerCase();
+    if (IGNORED_LOCKFILE_BASENAMES.has(lowerBase) || f.path.toLowerCase().endsWith(".map")) {
+      skippedLockOrMapFiles++;
+      // Note: lockfiles are still audited by dependencyAudit for Tarball Hijack!
+      continue;
+    }
+    if (f.content) {
+      let lineCount = 1;
+      for (let i = 0; i < f.content.length; i++) {
+        if (f.content.charCodeAt(i) === 10) lineCount++;
+      }
+      totalLinesScanned += lineCount;
+    }
+    if (isScannableCodeOrScript(f)) {
+      scannedCodeFiles++;
+    } else {
+      scannedConfigAndDocFiles++;
+    }
+  }
 
   // ------------------------------------------------------------------
   // LAYER 1: Metadata, Binaries, IDE Traps, AI Agent/MCP, Lifecycle Hooks
   // ------------------------------------------------------------------
+  const tL1Start = performance.now();
   emit({ type: "layer", layer: 1, status: "running" });
   emit({ type: "progress", progress: 22 });
   emit({
     type: "log",
-    text: `[L1] Quét ${repo.files.length} tệp trong RAM (${(repo.totalBytes / 1024).toFixed(1)} KB): kiểm tra IDE hooks, MCPoison, Binary Magic Bytes & Fork Diff...`,
+    text: `[L1] Quét ${repo.files.length} tệp trong RAM (${(repo.totalBytes / 1024).toFixed(1)} KB): kiểm tra IDE hooks, MCPoison, Dockerfile/Makefile, Binary Magic Bytes & Fork Diff...`,
     tone: "normal",
   });
 
   const layer1 = runLayer1Scan(repo, settings);
+  const layer1Ms = Math.max(1, Math.round(performance.now() - tL1Start));
   emit({ type: "layer", layer: 1, status: "done" });
   emit({ type: "progress", progress: 38 });
   emit({
     type: "log",
-    text: `[L1] Hoàn tất Lớp 1 -> Ghi nhận ${layer1.findings.length} tín hiệu (ưu tiên ${layer1.priorityFiles.length} tệp điểm nóng).`,
+    text: `[L1] Hoàn tất Lớp 1 (${layer1Ms} ms) -> Ghi nhận ${layer1.findings.length} tín hiệu (ưu tiên ${layer1.priorityFiles.length} tệp điểm nóng).`,
     tone: layer1.findings.some((f) => f.severity === "critical") ? "warn" : "normal",
   });
 
   // ------------------------------------------------------------------
   // LAYER 2: Unicode Stego, Entropy/SVG, Behavioral Triads & OSV/Supply Chain
   // ------------------------------------------------------------------
+  const tL2Start = performance.now();
   emit({ type: "layer", layer: 2, status: "running" });
   emit({ type: "progress", progress: 52 });
   emit({
     type: "log",
-    text: `[L2] Quét Unicode tàng hình, khoảng trắng đẩy dòng, Shannon Entropy (>= ${settings.entropyThreshold.toFixed(1)}) & Tam giác hành vi đa ngôn ngữ...`,
+    text: `[L2] Quét thực tế ${scannedCodeFiles} tệp code/script + ${scannedConfigAndDocFiles} tệp cấu hình (${totalLinesScanned.toLocaleString("en-US")} dòng) tìm Unicode ẩn, Entropy (>= ${settings.entropyThreshold.toFixed(1)}) & Tam giác hành vi...`,
     tone: "normal",
   });
 
@@ -195,7 +237,7 @@ export async function runScanOnVirtualRepo(
   emit({
     type: "log",
     text: settings.enableOsvAndTyposquatting
-      ? "[L2] Kiểm tra chuỗi cung ứng thư viện (OSV.dev Batch API, Typosquatting & Lockfile Tarball Hijack)..."
+      ? "[L2] Kiểm tra 100% thư viện qua OSV.dev Batch API (phân trang), Typosquatting & Lockfile Hijack (npm/yarn/pnpm/Poetry)..."
       : "[L2] Bỏ qua tra cứu mạng OSV.dev theo cấu hình (chỉ kiểm tra Typosquatting & Lockfile cục bộ)...",
     tone: "normal",
   });
@@ -205,23 +247,33 @@ export async function runScanOnVirtualRepo(
     ...options.dependencyOptions,
   });
 
+  if (depAudit.osvFailed) {
+    emit({
+      type: "log",
+      text: "[L2] Cảnh báo: Không kết nối được toàn bộ batch OSV.dev (đã đánh dấu rõ các gói chưa xác minh trên báo cáo).",
+      tone: "warn",
+    });
+  }
+
   const allRawFindings: RawFinding[] = [
     ...layer1.findings,
     ...layer2CodeFindings,
     ...depAudit.findings,
   ];
 
+  const layer2Ms = Math.max(1, Math.round(performance.now() - tL2Start));
   emit({ type: "layer", layer: 2, status: "done" });
   emit({ type: "progress", progress: 76 });
   emit({
     type: "log",
-    text: `[L2] Hoàn tất Lớp 2 -> Tổng ${allRawFindings.length} nghi vấn sơ bộ & ${depAudit.deps.length} thư viện đã kiểm tra.`,
+    text: `[L2] Hoàn tất Lớp 2 (${layer2Ms} ms) -> Tổng ${allRawFindings.length} nghi vấn sơ bộ & đã xác minh OSV ${depAudit.osvQueriedCount}/${depAudit.deps.length} gói.`,
     tone: "normal",
   });
 
   // ------------------------------------------------------------------
   // LAYER 3: Dual-Mode Adjudication ([L3-GEMINI] vs [L3-CODE])
   // ------------------------------------------------------------------
+  const tL3Start = performance.now();
   emit({ type: "layer", layer: 3, status: "running" });
   emit({ type: "progress", progress: 84 });
 
@@ -245,11 +297,12 @@ export async function runScanOnVirtualRepo(
     settings,
     options.geminiOptions
   );
+  const layer3Ms = Math.max(1, Math.round(performance.now() - tL3Start));
 
   if (dispatch.usedFallback) {
     emit({
       type: "log",
-      text: `[L3-CODE] Không gọi được Gemini AI (${dispatch.fallbackReason}) -> Tự động chuyển tiếp êm ái sang Deterministic Code Engine!`,
+      text: `[L3-CODE] Không gọi được Gemini AI (${dispatch.fallbackReason}) -> Tự động chuyển tiếp sang Deterministic Code Engine (${layer3Ms} ms)!`,
       tone: "warn",
     });
   }
@@ -291,6 +344,37 @@ export async function runScanOnVirtualRepo(
   }
 
   const riskyDepsCount = depAudit.deps.filter((d) => d.status !== "clean").length;
+  const totalMs = Math.max(1, Math.round(performance.now() - tPipelineStart));
+
+  const telemetry: ScanTelemetry = {
+    totalFiles: repo.files.length,
+    scannedCodeFiles,
+    scannedConfigAndDocFiles,
+    binaryFiles,
+    skippedLockOrMapFiles,
+    totalLinesScanned,
+    totalBytesRead: repo.totalBytes,
+    osvPackagesQueried: depAudit.osvQueriedCount,
+    layer1Ms,
+    layer2Ms,
+    layer3Ms,
+    totalMs,
+    usedAiFallback: dispatch.usedFallback,
+    aiFallbackReason: dispatch.fallbackReason,
+  };
+
+  let depsKpiLabel = "Không có manifest";
+  if (riskyDepsCount > 0) {
+    depsKpiLabel = `${riskyDepsCount} rủi ro / ${depAudit.deps.length} gói`;
+  } else if (depAudit.deps.length > 0) {
+    if (!settings.enableOsvAndTyposquatting) {
+      depsKpiLabel = `${depAudit.deps.length} gói (tắt OSV mạng)`;
+    } else if (depAudit.osvFailed) {
+      depsKpiLabel = `${depAudit.osvQueriedCount}/${depAudit.deps.length} đã tra OSV`;
+    } else {
+      depsKpiLabel = `${depAudit.osvQueriedCount} gói sạch (OSV)`;
+    }
+  }
 
   const report: ScanReport = {
     id: `scan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -309,12 +393,7 @@ export async function runScanOnVirtualRepo(
     kpis: {
       counts: scored.counts,
       trust: trustParts.join(" • ") || "GitHub Archive",
-      deps:
-        riskyDepsCount > 0
-          ? `${riskyDepsCount} rủi ro / ${depAudit.deps.length} gói`
-          : depAudit.deps.length > 0
-            ? `${depAudit.deps.length} gói sạch (OSV)`
-            : "Không có manifest",
+      deps: depsKpiLabel,
       files: `${suspiciousFilesCount} nghi vấn / ${repo.files.length} file`,
     },
     aiSummary: {
@@ -329,14 +408,13 @@ export async function runScanOnVirtualRepo(
     tree,
     deps: depAudit.deps,
     dockerCommand: buildDockerSandboxCommand(repo),
+    telemetry,
   };
 
   emit({ type: "progress", progress: 100 });
   emit({
     type: "log",
-    text: `[DONE] Tổng hợp điểm rủi ro: ${report.score}/100 (${report.levelLabel}) • Chế độ: ${
-      report.adjudicatorMode === "gemini-ai" ? "Gemini AI" : "Thuần Code"
-    }.`,
+    text: `[DONE] Đã quét ${totalLinesScanned.toLocaleString("en-US")} dòng trên ${repo.files.length} tệp trong ${totalMs} ms -> Điểm: ${report.score}/100 (${report.levelLabel}).`,
     tone: "success",
   });
   emit({ type: "report", report });

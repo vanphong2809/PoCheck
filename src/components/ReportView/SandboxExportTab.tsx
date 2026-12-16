@@ -114,6 +114,11 @@ export function buildFullMarkdownReport(report: ScanReport): string {
     `| **Độ tin cậy / Metadata** | ${report.kpis.trust} |`,
     `| **Thư viện (OSV.dev)** | ${report.kpis.deps} |`,
     `| **Phạm vi quét** | ${report.kpis.files} |`,
+    ...(report.telemetry
+      ? [
+          `| **Số liệu thực thi (Telemetry)** | Đã đọc ${report.telemetry.totalLinesScanned.toLocaleString("en-US")} dòng (${report.telemetry.scannedCodeFiles} code/script, ${report.telemetry.scannedConfigAndDocFiles} config/doc, ${report.telemetry.binaryFiles} binary) • OSV: ${report.telemetry.osvPackagesQueried} gói • Thời gian: ${report.telemetry.totalMs} ms |`,
+        ]
+      : []),
     ``,
     `## Đối chiếu Mục đích (README vs. Reality)`,
     `- **Mục đích công bố:** ${report.aiSummary.claimed}`,

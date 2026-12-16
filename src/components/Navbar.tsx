@@ -91,14 +91,25 @@ export function Navbar({
         <button
           type="button"
           onClick={() => onNavigate("settings")}
-          title="Bấm để bật/tắt AI hoặc thay đổi cấu hình"
+          title={
+            settings.aiEnabled && !settings.geminiApiKey.trim()
+              ? "AI đang bật nhưng chưa nhập Gemini API Key -> Hệ thống sẽ tự động chuyển về chế độ Thuần Code. Bấm để nhập Key."
+              : "Bấm để bật/tắt AI hoặc thay đổi cấu hình"
+          }
           className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-surface hover:bg-surfaceHover border border-borderSubtle text-xs font-mono text-gray-300 transition-colors"
         >
           {settings.aiEnabled ? (
-            <>
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span>{activeModelLabel}</span>
-            </>
+            settings.geminiApiKey.trim() ? (
+              <>
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                <span>{activeModelLabel}</span>
+              </>
+            ) : (
+              <>
+                <span className="w-2 h-2 rounded-full bg-amber-400" />
+                <span className="text-amber-300">{activeModelLabel} (Chưa có Key → Auto Code)</span>
+              </>
+            )
           ) : (
             <>
               <Cpu className="w-3.5 h-3.5 text-sky-400" />

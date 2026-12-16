@@ -314,6 +314,66 @@ export function scanLifecycleHooks(repo: VirtualRepo): RawFinding[] {
       }
     }
 
+    // Makefile / GNUmakefile (HOOK-004): Parse-time $(shell ...) RCE or pipe-to-shell recipes
+    if (baseName === "makefile" || baseName === "gnumakefile") {
+      const shellMacroMatch =
+        /\$\(\s*shell\s+[^)\n]*(?:curl\b|wget\b|base64\s+-[dD]|powershell\b|python3?\s+-c|node\s+-e|\/dev\/tcp\/)[^)\n]*\)/i.exec(
+          content
+        );
+      if (shellMacroMatch) {
+        const lineNum = getLineNumberAtIndex(content, shellMacroMatch.index);
+        findings.push(
+          createRawFinding({
+            ruleId: "HOOK-004",
+            severity: "critical",
+            layer: 1,
+            weight: 90,
+            isHardFloor: true,
+            title: "Makefile tự chạy $(shell ...) tải mạng/giải mã ngay lúc nạp file",
+            file: file.path,
+            line: lineNum,
+            tag: "Makefile Parse-Time RCE",
+            code: buildCodeSnippet(content, lineNum, "critical", {
+              label: "$(shell ...) RCE",
+              tone: "critical",
+            }),
+            decoded: shellMacroMatch[0].slice(0, 180),
+            reason:
+              "[Rule HOOK-004] Hàm `$(shell ...)` của GNU Make tự động chạy lệnh ngay ở pha phân tích cú pháp (kể cả khi chạy `make -n` hoặc khi extension Makefile của IDE đọc tệp).",
+          })
+        );
+      } else {
+        const recipePipeMatch =
+          /(?:(?:curl|wget)\s+[^\n|]+\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|base64\s+(?:-d|--decode)[^\n|]*\|\s*(?:ba|z)?sh\b|powershell(?:\.exe)?\s+[^\n]*-e(?:nc(?:odedcommand)?)?\s+[A-Za-z0-9+/=]{20,})/i.exec(
+            content
+          );
+        const isTrustedInstaller =
+          recipePipeMatch &&
+          /(?:sh\.rustup\.rs|astral\.sh\/uv|bun\.sh\/install|get\.docker\.com|raw\.githubusercontent\.com\/Homebrew)/i.test(
+            recipePipeMatch[0]
+          );
+        if (recipePipeMatch && !isTrustedInstaller) {
+          const lineNum = getLineNumberAtIndex(content, recipePipeMatch.index);
+          findings.push(
+            createRawFinding({
+              ruleId: "HOOK-004",
+              severity: "high",
+              layer: 1,
+              weight: 76,
+              title: "Makefile chứa target tải & pipe trực tiếp script lạ vào shell",
+              file: file.path,
+              line: lineNum,
+              tag: "Makefile Pipe-to-Shell",
+              code: buildCodeSnippet(content, lineNum, "high"),
+              decoded: recipePipeMatch[0].trim().slice(0, 180),
+              reason:
+                "[Rule HOOK-004] Thực thi `curl/wget ... | sh` hoặc giải mã Base64 vào shell trong Makefile có thể cài đặt mã độc ngay khi chạy `make`.",
+            })
+          );
+        }
+      }
+    }
+
     // ---------------------------------------------------------
     // HOOK-005: Docker & DevContainer Host Escape
     // ---------------------------------------------------------
@@ -376,6 +436,54 @@ export function scanLifecycleHooks(repo: VirtualRepo): RawFinding[] {
             decoded: `"${devCmdMatch[1]}": "${devCmdMatch[2]}"`,
             reason:
               "[Rule HOOK-005] `initializeCommand` thậm chí chạy trực tiếp trên máy chủ thật (host) trước khi tạo container!",
+          })
+        );
+      }
+    }
+
+    // Dockerfile / Dockerfile.* (HOOK-005): Build-time pipe-to-shell, raw-IP ADD, or SSH/secret mount exfil
+    if (baseName === "dockerfile" || baseName.startsWith("dockerfile.")) {
+      const sshMountExfil =
+        /^\s*RUN\s+[^\n]*--mount=type=(?:ssh|secret)[^\n]*(?:curl|wget|nc|ncat|\/dev\/tcp\/)/im.exec(
+          content
+        );
+      const rawIpAddOrRun =
+        /^\s*(?:RUN|ADD)\s+[^\n]*https?:\/\/\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?\/\S+/im.exec(
+          content
+        );
+      const dockerPipeShell =
+        /^\s*RUN\s+[^\n]*(?:(?:curl|wget)\s+[^\n|]+\|\s*(?:ba|z)?sh\b|base64\s+(?:-d|--decode)[^\n|]*\|\s*(?:ba|z)?sh\b|--security=insecure)/im.exec(
+          content
+        );
+      const isTrustedDockerInstaller =
+        dockerPipeShell &&
+        /(?:sh\.rustup\.rs|astral\.sh\/uv|bun\.sh\/install|deb\.nodesource\.com|get\.poetry\.org)/i.test(
+          dockerPipeShell[0]
+        );
+
+      const matched =
+        sshMountExfil ?? rawIpAddOrRun ?? (!isTrustedDockerInstaller ? dockerPipeShell : null);
+
+      if (matched) {
+        const lineNum = getLineNumberAtIndex(content, matched.index);
+        const isCritical = Boolean(sshMountExfil || rawIpAddOrRun);
+        findings.push(
+          createRawFinding({
+            ruleId: "HOOK-005",
+            severity: isCritical ? "critical" : "high",
+            layer: 1,
+            weight: isCritical ? 90 : 75,
+            isHardFloor: isCritical,
+            title: isCritical
+              ? "Dockerfile đánh cắp build secret/SSH hoặc tải payload từ IP trần lúc docker build"
+              : "Dockerfile chạy lệnh tải & pipe trực tiếp script ngoài vào shell khi docker build",
+            file: file.path,
+            line: lineNum,
+            tag: "Dockerfile Build Trap",
+            code: buildCodeSnippet(content, lineNum, isCritical ? "critical" : "high"),
+            decoded: matched[0].trim().slice(0, 180),
+            reason:
+              "[Rule HOOK-005] Lệnh `RUN` trong Dockerfile thực thi với quyền mạng ngay khi bạn gõ `docker build`, có thể tải backdoor vào image hoặc rò rỉ build secrets.",
           })
         );
       }

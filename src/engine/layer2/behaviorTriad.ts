@@ -1,4 +1,3 @@
-import path from "node:path";
 import type { ScanSettings } from "@/types/scan";
 import {
   buildCodeSnippet,
@@ -8,54 +7,7 @@ import {
   type VirtualFile,
   type VirtualRepo,
 } from "@/engine/types";
-
-const SCANNABLE_CODE_EXTS = new Set([
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  ".ts",
-  ".tsx",
-  ".mts",
-  ".cts",
-  ".py",
-  ".pyw",
-  ".rs",
-  ".go",
-  ".sh",
-  ".bash",
-  ".zsh",
-  ".ps1",
-  ".psm1",
-  ".bat",
-  ".cmd",
-  ".php",
-  ".rb",
-  ".pl",
-  ".lua",
-  ".java",
-  ".kt",
-  ".cs",
-  ".swift",
-  ".c",
-  ".cc",
-  ".cpp",
-  ".yml",
-  ".yaml",
-]);
-
-const SCANNABLE_BASENAMES = new Set(["makefile", "gnumakefile", "dockerfile", "justfile"]);
-
-const IGNORED_FILENAMES = new Set([
-  "package-lock.json",
-  "pnpm-lock.yaml",
-  "yarn.lock",
-  "cargo.lock",
-  "poetry.lock",
-  "composer.lock",
-  "go.sum",
-  "gemfile.lock",
-]);
+import { isScannableCodeOrScript } from "./scannableFiles";
 
 const DEFAULT_EXFIL_DOMAINS = [
   "webhook.site",
@@ -79,13 +31,7 @@ const FILE_READ_OR_EXEC_RE =
   /\b(?:readFileSync\b|readFile\b|createReadStream\b|open\s*\(|Path\s*\(|os\.homedir\b|expanduser\b|os\.path\.join\b|fs\.readdir\b|glob\.glob\b|ioutil\.ReadFile\b|os\.ReadFile\b|std::fs::read\b|Get-Content\b|cat\s+|tar\s+|zip\s+|child_process\b|subprocess\b|execSync\b|exec\s*\()/i;
 
 function isScannableCodeFile(file: VirtualFile): boolean {
-  if (file.isBinary || !file.content) return false;
-  const lower = file.path.toLowerCase();
-  const baseName = path.basename(lower);
-  if (IGNORED_FILENAMES.has(baseName)) return false;
-  if (SCANNABLE_BASENAMES.has(baseName)) return true;
-  const ext = path.extname(lower);
-  return SCANNABLE_CODE_EXTS.has(ext);
+  return isScannableCodeOrScript(file);
 }
 
 function isMinifiedBundle(file: VirtualFile): boolean {
@@ -155,6 +101,7 @@ function maskStandaloneDocstrings(content: string): string {
 }
 
 function findAllMatches(
+<<<<<<< HEAD
   content: string,
   regex: RegExp,
   skipComments = true
@@ -311,6 +258,38 @@ function findRealPayloadDecoders(
   }
 
   return results;
+=======
+  content: string,
+  regex: RegExp,
+  skipComments = true
+): Array<{ match: RegExpExecArray; line: number; lineText: string }> {
+  const searchTarget = skipComments ? maskStandaloneDocstrings(content) : content;
+  const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
+  const re = new RegExp(regex.source, flags);
+  const lines = content.split(/\r?\n/);
+  const results: Array<{ match: RegExpExecArray; line: number; lineText: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(searchTarget)) !== null) {
+    const line = getLineNumberAtIndex(searchTarget, m.index);
+    const lineText = lines[line - 1] ?? "";
+    if (m[0].length === 0) re.lastIndex++;
+    if (skipComments && isCommentOnlyLine(lineText)) {
+      continue;
+    }
+    results.push({ match: m, line, lineText });
+    if (results.length >= 64) break;
+  }
+  return results;
+}
+
+function findFirstMatch(
+  content: string,
+  regex: RegExp,
+  skipComments = true
+): { match: RegExpExecArray; line: number; lineText: string } | null {
+  const all = findAllMatches(content, regex, skipComments);
+  return all[0] ?? null;
+>>>>>>> 293370d (update)
 }
 
 /**
@@ -525,13 +504,12 @@ function scanExfil001SystemSecrets(
   }
 
   // 1B. macOS `security find-generic-password` / `find-internet-password`:
-  //     - Without `-w` or `-g`, macOS `security` ONLY checks item existence (never outputs secret) -> 0 points!
-  //     - Targeting browser/third-party secrets ("Chrome Safe Storage", "Brave Safe Storage", etc.) -> CRITICAL!
-  const macSecMatch = findFirstMatch(
+  //     Iterate ALL occurrences in the file so a benign check at top cannot mask a stealer call lower down!
+  const macSecMatches = findAllMatches(
     content,
     /find-(?:generic|internet)-password/i
   );
-  if (macSecMatch) {
+  for (const macSecMatch of macSecMatches) {
     const localWindow = lines
       .slice(Math.max(0, macSecMatch.line - 6), Math.min(lines.length, macSecMatch.line + 12))
       .join("\n");
@@ -562,7 +540,6 @@ function scanExfil001SystemSecrets(
           "Lệnh `security find-generic-password` trích xuất khóa bí mật (-w/-g) từ dịch vụ trình duyệt/bên thứ ba hoặc gửi trực tiếp ra mạng (mẫu Atomic/Banshee Stealer trên macOS).",
       });
     }
-    // Without -w/-g (attribute existence check only) or reading own app keychain without network exfil -> benign!
   }
 
   // Sensitive credential paths paired with file-reading / shell-exec primitives
@@ -1062,27 +1039,28 @@ function scanExfil004ReverseShellAndPersistence(
   ];
 
   for (const pat of persistencePatterns) {
-    const match = findFirstMatch(content, pat.re);
-    if (!match) continue;
-    if (pat.validate && !pat.validate(content, match.lineText)) continue;
-    return createRawFinding({
-      ruleId: "EXFIL-004",
-      severity: "critical",
-      layer: 2,
-      weight: 95,
-      isHardFloor: true,
-      title: `Cơ chế bám trụ / Cài RAT (${pat.label}) tại ${file.path}`,
-      file: file.path,
-      line: match.line,
-      tag: "OS Persistence / RAT",
-      code: buildCodeSnippet(content, match.line, "critical", {
-        label: pat.label,
-        tone: "critical",
-      }),
-      decoded: `${pat.desc} (${match.match[0]})`,
-      reason:
-        "Mã nguồn cố gắng tạo cơ chế tự chạy cùng hệ điều hành (Persistence) hoặc tải phần mềm điều khiển từ xa (RAT) ẩn.",
-    });
+    const matches = findAllMatches(content, pat.re);
+    for (const match of matches) {
+      if (pat.validate && !pat.validate(content, match.lineText)) continue;
+      return createRawFinding({
+        ruleId: "EXFIL-004",
+        severity: "critical",
+        layer: 2,
+        weight: 95,
+        isHardFloor: true,
+        title: `Cơ chế bám trụ / Cài RAT (${pat.label}) tại ${file.path}`,
+        file: file.path,
+        line: match.line,
+        tag: "OS Persistence / RAT",
+        code: buildCodeSnippet(content, match.line, "critical", {
+          label: pat.label,
+          tone: "critical",
+        }),
+        decoded: `${pat.desc} (${match.match[0]})`,
+        reason:
+          "Mã nguồn cố gắng tạo cơ chế tự chạy cùng hệ điều hành (Persistence) hoặc tải phần mềm điều khiển từ xa (RAT) ẩn.",
+      });
+    }
   }
 
   return null;
@@ -1094,8 +1072,7 @@ function scanExfil004ReverseShellAndPersistence(
  *  - Individual env reads (process.env.DATABASE_URL, os.getenv("PORT")) produce ZERO findings.
  *  - Idiomatic child-process env setup (`env = dict(os.environ); env["PATH"] = ...`) or dependency-injected
  *    config helpers (`plan(dict(os.environ))` + local `print(json.dumps(...))`) produce ZERO findings.
- *  - Requires explicit serialization + network OR an actual network send call (`TRUE_NETWORK_SEND_RE`)
- *    within local scope (+/- 20 lines) of `dict(os.environ)` / `os.Environ()`.
+ *  - Iterates ALL occurrences in the file so a benign env copy at the top NEVER masks an exfil dump lower down.
  */
 function scanExfil005BulkEnvDump(
   file: VirtualFile,
@@ -1123,34 +1100,36 @@ function scanExfil005BulkEnvDump(
   ];
 
   for (const pat of explicitPatterns) {
-    const match = findFirstMatch(content, pat.re);
-    if (!match) continue;
-    const localWindow = lines
-      .slice(Math.max(0, match.line - 12), Math.min(lines.length, match.line + 20))
-      .join("\n");
-    if (pat.re.source.includes("json\\.dumps") && !TRUE_NETWORK_SEND_RE.test(localWindow)) {
-      continue;
+    const matches = findAllMatches(content, pat.re);
+    for (const match of matches) {
+      const localWindow = lines
+        .slice(Math.max(0, match.line - 12), Math.min(lines.length, match.line + 20))
+        .join("\n");
+      if (pat.re.source.includes("json\\.dumps") && !TRUE_NETWORK_SEND_RE.test(localWindow)) {
+        continue;
+      }
+      return createRawFinding({
+        ruleId: "EXFIL-005",
+        severity: "critical",
+        layer: 2,
+        weight: 88,
+        title: `Trích xuất toàn bộ biến môi trường gửi ra mạng tại ${file.path}`,
+        file: file.path,
+        line: match.line,
+        tag: "Bulk Env Dump",
+        code: buildCodeSnippet(content, match.line, "critical", {
+          label: "ENV DUMP → NET",
+          tone: "critical",
+        }),
+        decoded: `${pat.desc} kết hợp lệnh gửi dữ liệu ra ngoài mạng trong cùng tệp.`,
+        reason:
+          "Ứng dụng thông thường chỉ đọc từng biến cụ thể (như process.env.PORT). Gom toàn bộ process.env / os.environ rồi gửi ra ngoài mạng là kỹ thuật đánh cắp API Key, AWS/GitHub Token hàng loạt.",
+      });
     }
-    return createRawFinding({
-      ruleId: "EXFIL-005",
-      severity: "critical",
-      layer: 2,
-      weight: 88,
-      title: `Trích xuất toàn bộ biến môi trường gửi ra mạng tại ${file.path}`,
-      file: file.path,
-      line: match.line,
-      tag: "Bulk Env Dump",
-      code: buildCodeSnippet(content, match.line, "critical", {
-        label: "ENV DUMP → NET",
-        tone: "critical",
-      }),
-      decoded: `${pat.desc} kết hợp lệnh gửi dữ liệu ra ngoài mạng trong cùng tệp.`,
-      reason:
-        "Ứng dụng thông thường chỉ đọc từng biến cụ thể (như process.env.PORT). Gom toàn bộ process.env / os.environ rồi gửi ra ngoài mạng là kỹ thuật đánh cắp API Key, AWS/GitHub Token hàng loạt.",
-    });
   }
 
   // 2. Context-sensitive bulk env copies (Python dict(os.environ) / Go os.Environ())
+  //    Checks EVERY occurrence in the file!
   const contextualPatterns: Array<{ re: RegExp; desc: string }> = [
     {
       re: /\bdict\s*\(\s*os\.environ\s*\)/,
@@ -1163,50 +1142,50 @@ function scanExfil005BulkEnvDump(
   ];
 
   for (const pat of contextualPatterns) {
-    const match = findFirstMatch(content, pat.re);
-    if (!match) continue;
+    const matches = findAllMatches(content, pat.re);
+    for (const match of matches) {
+      const localStart = Math.max(0, match.line - 10);
+      const localEnd = Math.min(lines.length, match.line + 20);
+      const localWindow = lines.slice(localStart, localEnd).join("\n");
 
-    const localStart = Math.max(0, match.line - 10);
-    const localEnd = Math.min(lines.length, match.line + 20);
-    const localWindow = lines.slice(localStart, localEnd).join("\n");
-
-    // Must have a TRUE network transmission call nearby (NOT local `print(json.dumps(...))`)
-    if (!TRUE_NETWORK_SEND_RE.test(localWindow)) {
-      continue;
-    }
-
-    // Check if it's purely mutating a local env dict for subprocess.run(..., env=...)
-    const assignMatch = match.lineText.match(/(\w+)\s*=\s*dict\s*\(\s*os\.environ\s*\)/);
-    if (assignMatch) {
-      const varName = assignMatch[1];
-      const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const isMutatedForSubprocess =
-        new RegExp(`\\b${escapedVar}\\s*\\[\\s*["'][^"']+["']\\s*\\]\\s*=`).test(localWindow) &&
-        !new RegExp(
-          `\\b(?:requests\\.(?:post|put)|httpx\\.(?:post|put)|urlopen|socket\\.send)\\b[^\\n]*\\b${escapedVar}\\b`
-        ).test(localWindow);
-      if (isMutatedForSubprocess) {
+      // Must have a TRUE network transmission call nearby (NOT local `print(json.dumps(...))`)
+      if (!TRUE_NETWORK_SEND_RE.test(localWindow)) {
         continue;
       }
-    }
 
-    return createRawFinding({
-      ruleId: "EXFIL-005",
-      severity: "critical",
-      layer: 2,
-      weight: 88,
-      title: `Trích xuất toàn bộ biến môi trường gửi ra mạng tại ${file.path}`,
-      file: file.path,
-      line: match.line,
-      tag: "Bulk Env Dump",
-      code: buildCodeSnippet(content, match.line, "critical", {
-        label: "ENV DUMP → NET",
-        tone: "critical",
-      }),
-      decoded: `${pat.desc} kết hợp lệnh gửi dữ liệu ra ngoài mạng trong cùng vùng code.`,
-      reason:
-        "Ứng dụng thông thường chỉ đọc từng biến cụ thể (như os.getenv('PORT')). Gom toàn bộ os.environ rồi gửi ra ngoài mạng là kỹ thuật đánh cắp API Key, AWS/GitHub Token hàng loạt.",
-    });
+      // Check if THIS occurrence is purely mutating a local env dict for subprocess.run(..., env=...)
+      const assignMatch = match.lineText.match(/(\w+)\s*=\s*dict\s*\(\s*os\.environ\s*\)/);
+      if (assignMatch) {
+        const varName = assignMatch[1];
+        const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const isMutatedForSubprocess =
+          new RegExp(`\\b${escapedVar}\\s*\\[\\s*["'][^"']+["']\\s*\\]\\s*=`).test(localWindow) &&
+          !new RegExp(
+            `\\b(?:requests\\.(?:post|put)|httpx\\.(?:post|put)|urlopen|socket\\.send)\\b[^\\n]*\\b${escapedVar}\\b`
+          ).test(localWindow);
+        if (isMutatedForSubprocess) {
+          continue;
+        }
+      }
+
+      return createRawFinding({
+        ruleId: "EXFIL-005",
+        severity: "critical",
+        layer: 2,
+        weight: 88,
+        title: `Trích xuất toàn bộ biến môi trường gửi ra mạng tại ${file.path}`,
+        file: file.path,
+        line: match.line,
+        tag: "Bulk Env Dump",
+        code: buildCodeSnippet(content, match.line, "critical", {
+          label: "ENV DUMP → NET",
+          tone: "critical",
+        }),
+        decoded: `${pat.desc} kết hợp lệnh gửi dữ liệu ra ngoài mạng trong cùng vùng code.`,
+        reason:
+          "Ứng dụng thông thường chỉ đọc từng biến cụ thể (như os.getenv('PORT')). Gom toàn bộ os.environ rồi gửi ra ngoài mạng là kỹ thuật đánh cắp API Key, AWS/GitHub Token hàng loạt.",
+      });
+    }
   }
 
   return null;

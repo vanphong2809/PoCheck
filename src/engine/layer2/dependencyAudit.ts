@@ -23,6 +23,8 @@ export interface ExtractedDependency {
 export interface DependencyAuditResult {
   findings: RawFinding[];
   deps: DependencyAuditItem[];
+  osvQueriedCount: number;
+  osvFailed: boolean;
 }
 
 export interface OsvVulnerabilitySummary {
@@ -298,6 +300,7 @@ export function extractDependencies(repo: VirtualRepo): ExtractedDependency[] {
         const sections: Array<[string, boolean]> = [
           ["dependencies", false],
           ["optionalDependencies", false],
+          ["peerDependencies", false],
           ["devDependencies", true],
         ];
         for (const [sec, isDev] of sections) {
@@ -357,8 +360,8 @@ export function extractDependencies(repo: VirtualRepo): ExtractedDependency[] {
         }
       }
     } else if (base === "pyproject.toml") {
-      // Parse PEP 621 dependencies = [ ... ]
-      const depsBlock = /dependencies\s*=\s*\[([\s\S]*?)\]/m.exec(content);
+      // 1) Parse PEP 621 dependencies = [ ... ]
+      const depsBlock = /^\s*dependencies\s*=\s*\[([\s\S]*?)\]/m.exec(content);
       if (depsBlock) {
         const itemRe = /["']([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*([^"']*)["']/g;
         let m: RegExpExecArray | null;
@@ -372,6 +375,36 @@ export function extractDependencies(repo: VirtualRepo): ExtractedDependency[] {
             isDev: false,
             sourceFile: file.path,
             line: getLineNumberAtIndex(content, depsBlock.index + m.index),
+          });
+        }
+      }
+
+      // 2) Parse Poetry [tool.poetry.dependencies] & [tool.poetry.group.*.dependencies] / [tool.poetry.dev-dependencies]
+      const lines = content.split(/\r?\n/);
+      let inPoetryDeps = false;
+      let isPoetryDev = false;
+      for (let i = 0; i < lines.length; i++) {
+        const trimmed = lines[i].trim();
+        if (trimmed.startsWith("[")) {
+          inPoetryDeps =
+            /^\[tool\.poetry(?:\.group\.[A-Za-z0-9_-]+)?\.(?:dev-)?dependencies\]$/i.test(trimmed);
+          isPoetryDev = /dev/i.test(trimmed);
+          continue;
+        }
+        if (!inPoetryDeps || !trimmed || trimmed.startsWith("#")) continue;
+        const m = trimmed.match(/^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/);
+        if (m) {
+          const pkgName = m[1];
+          if (pkgName.toLowerCase() === "python") continue;
+          const rawVal = m[2].trim().replace(/^["']|["']$/g, "");
+          deps.push({
+            name: pkgName,
+            rawVersion: rawVal,
+            cleanVersion: cleanSemver(rawVal),
+            ecosystem: "PyPI",
+            isDev: isPoetryDev,
+            sourceFile: file.path,
+            line: i + 1,
           });
         }
       }
@@ -683,6 +716,43 @@ function scanLockfilesAndDirectUrls(
         );
         break;
       }
+    } else if (base === "pnpm-lock.yaml") {
+      const tarballRe = /\btarball\s*:\s*['"]?(https?:\/\/[^\s'"#},]+)['"]?/gi;
+      let m: RegExpExecArray | null;
+      while ((m = tarballRe.exec(content)) !== null) {
+        const tarballUrl = m[1];
+        let host = "";
+        try {
+          host = new URL(tarballUrl).hostname.toLowerCase();
+        } catch {
+          continue;
+        }
+        if (TRUSTED_NPM_REGISTRY_HOSTS.has(host)) continue;
+
+        const line = getLineNumberAtIndex(content, m.index);
+        hijackedNames.set(host, `pnpm Lockfile Hijack → ${tarballUrl}`);
+        findings.push(
+          createRawFinding({
+            ruleId: "DEP-003",
+            severity: "critical",
+            layer: 2,
+            weight: 90,
+            isHardFloor: true,
+            title: `pnpm Lockfile Tarball Hijack trỏ tới máy chủ ngoài (${host})`,
+            file: file.path,
+            line,
+            tag: "Lockfile Injection",
+            code: buildCodeSnippet(content, line, "critical", {
+              label: "LOCKFILE HIJACK",
+              tone: "critical",
+            }),
+            decoded: `pnpm-lock.yaml trỏ trường tarball sang máy chủ ngoài registry chính thức: ${tarballUrl}`,
+            reason:
+              "Tráo URL tarball trong pnpm-lock.yaml cho phép cài mã độc ngầm khi chạy pnpm install mà không thay đổi package.json.",
+          })
+        );
+        break;
+      }
     }
   }
 
@@ -690,13 +760,19 @@ function scanLockfilesAndDirectUrls(
 }
 
 /**
- * DEP-001: Query OSV.dev Batch API (https://api.osv.dev/v1/querybatch)
+ * DEP-001: Query OSV.dev Batch API across ALL packages in chunks of 80 (never truncates at 80!).
  */
 async function queryOsvBatch(
   deps: ExtractedDependency[],
   fetchImpl: typeof fetch
-): Promise<Map<number, OsvVulnerabilitySummary[]>> {
-  const resultMap = new Map<number, OsvVulnerabilitySummary[]>();
+): Promise<{
+  vulnsByIdx: Map<number, OsvVulnerabilitySummary[]>;
+  queriedIdxSet: Set<number>;
+  hadError: boolean;
+}> {
+  const vulnsByIdx = new Map<number, OsvVulnerabilitySummary[]>();
+  const queriedIdxSet = new Set<number>();
+  let hadError = false;
   const queryable: Array<{ idx: number; dep: ExtractedDependency }> = [];
 
   for (let i = 0; i < deps.length; i++) {
@@ -707,44 +783,55 @@ async function queryOsvBatch(
     queryable.push({ idx: i, dep });
   }
 
-  if (queryable.length === 0) return resultMap;
-
-  // Batch up to 80 packages per request
-  const batchSlice = queryable.slice(0, 80);
-  const queries = batchSlice.map(({ dep }) => ({
-    package: {
-      name: dep.name,
-      ecosystem: dep.ecosystem,
-    },
-    ...(dep.cleanVersion ? { version: dep.cleanVersion } : {}),
-  }));
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
-    const response = await fetchImpl("https://api.osv.dev/v1/querybatch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ queries }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (!response.ok) return resultMap;
-    const data = (await response.json()) as OsvQueryBatchResponse;
-    if (!Array.isArray(data.results)) return resultMap;
-
-    for (let i = 0; i < data.results.length; i++) {
-      const vulns = data.results[i]?.vulns;
-      if (Array.isArray(vulns) && vulns.length > 0) {
-        resultMap.set(batchSlice[i].idx, vulns);
-      }
-    }
-  } catch {
-    // Graceful offline / timeout fallback
+  if (queryable.length === 0) {
+    return { vulnsByIdx, queriedIdxSet, hadError: false };
   }
 
-  return resultMap;
+  const CHUNK_SIZE = 80;
+  for (let offset = 0; offset < queryable.length; offset += CHUNK_SIZE) {
+    const batchSlice = queryable.slice(offset, offset + CHUNK_SIZE);
+    const queries = batchSlice.map(({ dep }) => ({
+      package: {
+        name: dep.name,
+        ecosystem: dep.ecosystem,
+      },
+      ...(dep.cleanVersion ? { version: dep.cleanVersion } : {}),
+    }));
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      const response = await fetchImpl("https://api.osv.dev/v1/querybatch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ queries }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (!response.ok) {
+        hadError = true;
+        continue;
+      }
+      const data = (await response.json()) as OsvQueryBatchResponse;
+      if (!Array.isArray(data.results)) {
+        hadError = true;
+        continue;
+      }
+
+      for (let i = 0; i < batchSlice.length; i++) {
+        queriedIdxSet.add(batchSlice[i].idx);
+        const vulns = data.results[i]?.vulns;
+        if (Array.isArray(vulns) && vulns.length > 0) {
+          vulnsByIdx.set(batchSlice[i].idx, vulns);
+        }
+      }
+    } catch {
+      hadError = true;
+    }
+  }
+
+  return { vulnsByIdx, queriedIdxSet, hadError };
 }
 
 /**
@@ -796,7 +883,15 @@ export async function runDependencyAudit(
   }
 
   // 3. DEP-001: OSV.dev Batch Query (distinguish MAL-* malware from regular CVEs)
-  const osvMap = enableOsv && fetchImpl ? await queryOsvBatch(extracted, fetchImpl) : new Map<number, OsvVulnerabilitySummary[]>();
+  const osvOutcome =
+    enableOsv && fetchImpl
+      ? await queryOsvBatch(extracted, fetchImpl)
+      : {
+          vulnsByIdx: new Map<number, OsvVulnerabilitySummary[]>(),
+          queriedIdxSet: new Set<number>(),
+          hadError: false,
+        };
+  const osvMap = osvOutcome.vulnsByIdx;
   const depItems: DependencyAuditItem[] = [];
 
   for (let i = 0; i < extracted.length; i++) {
@@ -898,15 +993,27 @@ export async function runDependencyAudit(
         detail: `Lưu ý ${dep.isDev ? "devDependency " : ""}(${vulns[0].id}) — không phải mã độc`,
       });
     } else {
+      const verifiedClean = osvOutcome.queriedIdxSet.has(i);
       depItems.push({
         name: dep.name,
         version: dep.rawVersion,
         ecosystem: dep.ecosystem,
         status: "clean",
-        detail: enableOsv ? "An toàn (OSV.dev sạch)" : "Chưa bật tra cứu OSV mạng",
+        detail: !enableOsv
+          ? "Chưa bật tra cứu OSV mạng"
+          : verifiedClean
+            ? "An toàn (đã xác minh OSV.dev)"
+            : osvOutcome.hadError
+              ? "Chưa xác minh (lỗi kết nối OSV.dev)"
+              : "Phụ thuộc nội bộ (workspace/local)",
       });
     }
   }
 
-  return { findings, deps: depItems };
+  return {
+    findings,
+    deps: depItems,
+    osvQueriedCount: osvOutcome.queriedIdxSet.size,
+    osvFailed: osvOutcome.hadError,
+  };
 }

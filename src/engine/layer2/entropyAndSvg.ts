@@ -6,38 +6,10 @@ import {
   type RawFinding,
   type VirtualRepo,
 } from "@/engine/types";
-
-const IGNORED_ENTROPY_FILENAMES = new Set([
-  "package-lock.json",
-  "pnpm-lock.yaml",
-  "yarn.lock",
-  "cargo.lock",
-  "poetry.lock",
-  "composer.lock",
-  "go.sum",
-  "gemfile.lock",
-  "bun.lockb",
-  "bun.lock",
-]);
-
-const SCANNABLE_CODE_EXTS = new Set([
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  ".ts",
-  ".tsx",
-  ".py",
-  ".rs",
-  ".go",
-  ".sh",
-  ".bash",
-  ".ps1",
-  ".php",
-  ".rb",
-  ".java",
-  ".cs",
-]);
+import {
+  IGNORED_LOCKFILE_BASENAMES,
+  isScannableCodeOrScript,
+} from "./scannableFiles";
 
 /**
  * Compute Shannon Entropy in bits per character.
@@ -118,7 +90,7 @@ export function scanEntropyAndSvg(
     const ext = path.extname(lower);
     const content = file.content;
 
-    if (IGNORED_ENTROPY_FILENAMES.has(baseName) || lower.endsWith(".map")) {
+    if (IGNORED_LOCKFILE_BASENAMES.has(baseName) || lower.endsWith(".map")) {
       continue;
     }
 
@@ -155,7 +127,7 @@ export function scanEntropyAndSvg(
       continue;
     }
 
-    if (!SCANNABLE_CODE_EXTS.has(ext)) continue;
+    if (!isScannableCodeOrScript(file)) continue;
 
     // ---------------------------------------------------------
     // 2. Anti-Spoofing .min.js Verification (Never blindly skip!)

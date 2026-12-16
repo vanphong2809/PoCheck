@@ -6,42 +6,7 @@ import {
   type RawFinding,
   type VirtualRepo,
 } from "@/engine/types";
-
-const CODE_EXTENSIONS = new Set([
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  ".ts",
-  ".tsx",
-  ".mts",
-  ".cts",
-  ".py",
-  ".pyw",
-  ".rs",
-  ".go",
-  ".rb",
-  ".php",
-  ".sh",
-  ".bash",
-  ".zsh",
-  ".ps1",
-  ".psm1",
-  ".bat",
-  ".cmd",
-  ".c",
-  ".cc",
-  ".cpp",
-  ".h",
-  ".hpp",
-  ".cs",
-  ".java",
-  ".kt",
-  ".swift",
-  ".lua",
-  ".pl",
-  ".json",
-]);
+import { isScannableCodeOrScript } from "./scannableFiles";
 
 /**
  * Check if a code point is a Variation Selector (GlassWorm range) or Unicode Tag
@@ -178,7 +143,7 @@ export function scanUnicodeAndWhitespace(repo: VirtualRepo): RawFinding[] {
   for (const file of repo.files) {
     if (file.isBinary || !file.content) continue;
     const ext = path.extname(file.path).toLowerCase();
-    const isCodeFile = CODE_EXTENSIONS.has(ext);
+    const isCodeFile = isScannableCodeOrScript(file, { includeJson: true });
     const isLocaleDoc = isLocaleOrDocFile(file.path);
     const content = file.content;
     const lines = content.split(/\r?\n/);
