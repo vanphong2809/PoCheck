@@ -1,0 +1,83 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #0B0F19;
+    color: #F3F4F6;
+    overflow-x: hidden;
+  }
+}
+
+/* Sleek Obsidian scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0B0F19;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #374151;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #4B5563;
+}
+
+.glass-card {
+  background: rgba(17, 24, 39, 0.78);
+  backdrop-filter: blur(12px);
+  border: 1px solid #1F2937;
+}
+
+.code-line-highlight-critical {
+  background: rgba(239, 68, 68, 0.16);
+  border-left: 3px solid #EF4444;
+}
+
+.code-line-highlight-high {
+  background: rgba(249, 115, 22, 0.16);
+  border-left: 3px solid #F97316;
+}
+
+.code-line-highlight-medium {
+  background: rgba(234, 179, 8, 0.14);
+  border-left: 3px solid #EAB308;
+}
+
+@keyframes pulseGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(59, 130, 246, 0);
+  }
+}
+
+.animate-pulse-glow {
+  animation: pulseGlow 2s infinite;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.fade-in {
+  animation: fadeIn 0.22s ease-out forwards;
+}
