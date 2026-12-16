@@ -36,9 +36,7 @@ interface ToastItem {
 export default function HomePage() {
   const [screen, setScreen] = useState<ScreenName>("scanner");
   const [settings, setSettings] = useState<ScanSettings>(DEFAULT_SCAN_SETTINGS);
-  const [repoUrl, setRepoUrl] = useState(
-    "https://github.com/dev-tools-x/auto-env-sync"
-  );
+  const [repoUrl, setRepoUrl] = useState("");
   const [branch, setBranch] = useState("");
 
   const [history, setHistory] = useState<ScanHistoryItem[]>(() =>
@@ -141,13 +139,17 @@ export default function HomePage() {
 
   const handleNavigate = useCallback(
     (next: ScreenName) => {
+      if (screen === "scanning" && next === "report" && !isDemoScanActive && !scanError) {
+        showToast("Đang quét repository — vui lòng chờ hoàn tất để xem báo cáo thực tế.", "info");
+        return;
+      }
       if (next !== "scanning") {
         clearPipelineTimers();
       }
       setScreen(next);
       window.scrollTo({ top: 0, behavior: "smooth" });
     },
-    [clearPipelineTimers]
+    [clearPipelineTimers, isDemoScanActive, scanError, screen, showToast]
   );
 
   const runDemoPipeline = useCallback(
@@ -157,8 +159,6 @@ export default function HomePage() {
       setScanError(null);
       const report = buildDemoReport(key, settings);
       setActiveReport(report);
-      setRepoUrl(report.repoUrl);
-      setBranch(report.branch);
       setScanningRepoTitle(report.repo);
       setScanProgress(5);
       setLayerStatuses({ 1: "pending", 2: "pending", 3: "pending" });

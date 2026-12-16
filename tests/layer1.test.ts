@@ -1,7 +1,10 @@
 import zlib from "node:zlib";
 import tar from "tar-stream";
 import { describe, expect, it } from "vitest";
-import { parseGitHubUrl } from "@/engine/ingestion/githubMetadata";
+import {
+  parseGitHubUrl,
+  parseTotalCountFromLinkHeader,
+} from "@/engine/ingestion/githubMetadata";
 import { extractTarGzBufferToVirtualRepo } from "@/engine/ingestion/githubTarball";
 import { runLayer1Scan } from "@/engine/layer1";
 import { detectBinaryMagic } from "@/engine/layer1/binaryDetector";
@@ -107,6 +110,14 @@ describe("Session 2: GitHub URL Parsing & Zero-Clone RAM Tarball Hardening", () 
       branch: "main",
     });
     expect(() => parseGitHubUrl("https://evil.example.com/a/b")).toThrow();
+
+    expect(
+      parseTotalCountFromLinkHeader(
+        '<https://api.github.com/repositories/1235039420/commits?sha=main&per_page=1&page=2>; rel="next", <https://api.github.com/repositories/1235039420/commits?sha=main&per_page=1&page=549>; rel="last"',
+        1
+      )
+    ).toBe(549);
+    expect(parseTotalCountFromLinkHeader(null, 1)).toBe(1);
   });
 
   it("extracts tarball completely in RAM, blocks Tar Slip & symlinks, and detects disguised ELF", async () => {
@@ -301,5 +312,44 @@ describe("Session 2: Zero False Positives on Legitimate Developer Repos", () => 
 
     const res = runLayer1Scan(repo, { enableAutoRunHooks: true });
     expect(res.findings.some((f) => f.ruleId === "HOOK-001")).toBe(true);
+  });
+
+  it("catches DLL sideloading (1 modified DLL next to verified exiftool.exe) and keeps root/hook-executed .exe at HIGH", () => {
+    const peHeader = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]);
+    const repo = makeRepo([
+      {
+        path: ".resources/win/bin/exiftool.exe",
+        sizeBytes: 56832,
+        isBinary: true,
+        buffer: peHeader,
+        sha256: "5404a3c38f094ca1ea5e73811b9f2bdcfec9c4a574484dc33229046be8919dfd",
+        magicType: "pe-windows",
+      },
+      {
+        path: ".resources/win/bin/exiftool_files/libwinpthread-1.dll",
+        sizeBytes: 60416,
+        isBinary: true,
+        buffer: peHeader,
+        sha256: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        magicType: "pe-windows",
+      },
+      {
+        path: "loader.exe",
+        sizeBytes: 40960,
+        isBinary: true,
+        buffer: peHeader,
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        magicType: "pe-windows",
+      },
+    ]);
+
+    const res = runLayer1Scan(repo, { enableAutoRunHooks: true });
+    const binFindings = res.findings.filter((f) => f.ruleId === "BIN-001");
+    // Verified exiftool.exe is skipped, tampered DLL is flagged, and root loader.exe stays HIGH (60)!
+    expect(binFindings.some((f) => f.file.endsWith("exiftool.exe"))).toBe(false);
+    expect(binFindings.some((f) => f.file.endsWith("libwinpthread-1.dll"))).toBe(true);
+    expect(
+      binFindings.some((f) => f.file === "loader.exe" && f.severity === "high" && f.weight === 60)
+    ).toBe(true);
   });
 });

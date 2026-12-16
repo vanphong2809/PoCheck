@@ -1,12 +1,16 @@
+import crypto from "node:crypto";
 import path from "node:path";
 import {
   DISGUISED_NON_EXECUTABLE_EXTENSIONS,
   SUSPICIOUS_COMMITTED_BINARY_EXTENSIONS,
+  VERIFIED_RELEASE_BINARY_SHA256,
 } from "@/config/allowlists";
 import {
   createRawFinding,
+  findPrimaryReadmeFile,
   type BinaryMagicType,
   type RawFinding,
+  type VirtualFile,
   type VirtualRepo,
 } from "@/engine/types";
 
@@ -176,18 +180,194 @@ function isExecutableMagic(magic?: BinaryMagicType): boolean {
   );
 }
 
+const BUNDLED_RUNTIME_ALLOWED_EXTS = new Set(["", ".exe", ".dll", ".dylib", ".so"]);
+
+function normalizeRelDir(rawDir: string): string | null {
+  const cleaned = rawDir
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+\*\*.*$/, "")
+    .replace(/\/+$/, "");
+  // Reject empty, root ".", traversal "..", or single wildcard so attackers cannot whitelist repo root
+  if (!cleaned || cleaned === "." || cleaned.includes("..") || cleaned.startsWith("/")) {
+    return null;
+  }
+  return cleaned.toLowerCase();
+}
+
+/**
+ * Extract explicitly declared desktop app bundled binary directories from Electron (`extraResources` / `extraFiles`)
+ * and Tauri (`bundle.externalBin`), plus collect any raw auto-run hook strings to ensure bundled binaries are NEVER auto-executed on install/open.
+ */
+function inspectRepoPackagingContext(repo: VirtualRepo): {
+  declaredResourceDirs: string[];
+  autoRunHookBlob: string;
+} {
+  const declaredDirs = new Set<string>();
+  const autoRunParts: string[] = [];
+
+  const collectExtraResourceEntries = (entries: unknown) => {
+    if (!Array.isArray(entries)) return;
+    for (const item of entries) {
+      if (typeof item === "string") {
+        const norm = normalizeRelDir(item);
+        if (norm) declaredDirs.add(norm);
+      } else if (item && typeof item === "object" && "from" in item) {
+        const fromVal = (item as { from?: unknown }).from;
+        if (typeof fromVal === "string") {
+          const norm = normalizeRelDir(fromVal);
+          if (norm) declaredDirs.add(norm);
+        }
+      }
+    }
+  };
+
+  const pkgFile = repo.files.find((f) => f.path.toLowerCase() === "package.json" && f.content);
+  if (pkgFile?.content) {
+    try {
+      const pkg = JSON.parse(pkgFile.content) as {
+        scripts?: Record<string, unknown>;
+        build?: Record<string, unknown>;
+      };
+      if (pkg.scripts && typeof pkg.scripts === "object") {
+        for (const hookName of ["preinstall", "install", "postinstall", "prepare"]) {
+          const val = pkg.scripts[hookName];
+          if (typeof val === "string") autoRunParts.push(val.toLowerCase());
+        }
+      }
+      if (pkg.build && typeof pkg.build === "object") {
+        collectExtraResourceEntries(pkg.build.extraResources);
+        collectExtraResourceEntries(pkg.build.extraFiles);
+        for (const plat of ["win", "windows", "mac", "linux"]) {
+          const platCfg = pkg.build[plat];
+          if (platCfg && typeof platCfg === "object") {
+            collectExtraResourceEntries((platCfg as Record<string, unknown>).extraResources);
+            collectExtraResourceEntries((platCfg as Record<string, unknown>).extraFiles);
+          }
+        }
+      }
+    } catch {
+      // ignore malformed package.json
+    }
+  }
+
+  const tasksFile = repo.files.find(
+    (f) => f.path.toLowerCase() === ".vscode/tasks.json" && f.content
+  );
+  if (tasksFile?.content) {
+    autoRunParts.push(tasksFile.content.toLowerCase());
+  }
+
+  const ebYml = repo.files.find(
+    (f) =>
+      (f.path.toLowerCase() === "electron-builder.yml" ||
+        f.path.toLowerCase() === "electron-builder.yaml") &&
+      f.content
+  );
+  if (ebYml?.content) {
+    const fromRe = /^\s*-?\s*from:\s*["']?([^"'\r\n#]+)["']?/gm;
+    let m: RegExpExecArray | null;
+    while ((m = fromRe.exec(ebYml.content)) !== null) {
+      const norm = normalizeRelDir(m[1]);
+      if (norm) declaredDirs.add(norm);
+    }
+  }
+
+  const tauriConf = repo.files.find(
+    (f) => f.path.toLowerCase() === "src-tauri/tauri.conf.json" && f.content
+  );
+  if (tauriConf?.content) {
+    try {
+      const parsed = JSON.parse(tauriConf.content) as {
+        bundle?: { externalBin?: unknown };
+      };
+      if (Array.isArray(parsed.bundle?.externalBin)) {
+        for (const binPath of parsed.bundle.externalBin) {
+          if (typeof binPath === "string") {
+            const parentDir = path.posix.dirname(`src-tauri/${binPath.replace(/^\.\//, "")}`);
+            const norm = normalizeRelDir(parentDir);
+            if (norm) declaredDirs.add(norm);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    declaredResourceDirs: Array.from(declaredDirs),
+    autoRunHookBlob: autoRunParts.join("\n"),
+  };
+}
+
+/**
+ * Determine whether a binary resides in a dedicated helper/bundled-runtime directory (returning the group root dir)
+ * rather than loose in repo root, `src/`, `scripts/`, or hidden IDE config folders.
+ */
+function resolveBundledHelperGroupDir(
+  filePath: string,
+  ext: string,
+  declaredResourceDirs: string[],
+  autoRunHookBlob: string
+): string | null {
+  if (!BUNDLED_RUNTIME_ALLOWED_EXTS.has(ext)) {
+    return null;
+  }
+
+  const lowerPath = filePath.toLowerCase();
+  const baseName = path.basename(lowerPath);
+  if (
+    autoRunHookBlob &&
+    (autoRunHookBlob.includes(lowerPath) ||
+      (baseName.length >= 5 && autoRunHookBlob.includes(baseName)))
+  ) {
+    return null;
+  }
+
+  for (const declared of declaredResourceDirs) {
+    if (lowerPath.startsWith(`${declared}/`)) {
+      return filePath.slice(0, declared.length);
+    }
+  }
+
+  if (lowerPath.startsWith("bin/")) return "bin";
+  if (lowerPath.startsWith("tools/")) return "tools";
+
+  const nestedResourceBin =
+    /^((?:\.resources|resources|vendor|third_party|src-tauri)\/(?:[^/]+\/)*(?:bin|binaries))\//i.exec(
+      filePath
+    );
+  if (nestedResourceBin) {
+    return nestedResourceBin[1];
+  }
+
+  // Classic Unix extensionless helper under `<subproject>/bin/<tool>`
+  if (ext === "" && lowerPath.includes("/bin/")) {
+    const idx = lowerPath.indexOf("/bin/");
+    return filePath.slice(0, idx + 4);
+  }
+
+  return null;
+}
+
 /**
  * Layer 1 Binary & Archive Detector (BIN-001, BIN-002)
  */
 export function scanBinariesAndArchives(repo: VirtualRepo): RawFinding[] {
   const findings: RawFinding[] = [];
 
-  const readmeFile = repo.files.find(
-    (f) => f.path.toLowerCase() === "readme.md" || f.path.toLowerCase() === "readme"
-  );
+  const readmeFile = findPrimaryReadmeFile(repo);
   const readmeHasPasswordLure = readmeFile?.content
     ? /\b(password|pass\s*:|mật\s*khẩu|unzip\s+-P|7z\s+x\s+-p)\b/i.test(readmeFile.content)
     : false;
+
+  const { declaredResourceDirs, autoRunHookBlob } = inspectRepoPackagingContext(repo);
+  const bundledHelperGroups = new Map<
+    string,
+    Array<{ file: VirtualFile; ext: string; magic?: BinaryMagicType }>
+  >();
 
   for (const file of repo.files) {
     const ext = path.extname(file.path).toLowerCase();
@@ -223,13 +403,24 @@ export function scanBinariesAndArchives(repo: VirtualRepo): RawFinding[] {
       continue;
     }
 
-    // BIN-001 (HIGH): Unverified precompiled binary committed to source repo
+    // BIN-001 (HIGH/MEDIUM): Unverified precompiled binary committed to source repo
     const isBenignGradleWrapper =
       baseName === "gradle-wrapper.jar" &&
       file.path.toLowerCase().includes("gradle/wrapper/gradle-wrapper.jar");
 
+    const fullFileSha256 =
+      file.sha256 ??
+      (file.buffer.length === file.sizeBytes && file.sizeBytes > 0
+        ? crypto.createHash("sha256").update(file.buffer).digest("hex")
+        : undefined);
+    const isCryptographicallyVerifiedHelper =
+      !file.isForkModified &&
+      fullFileSha256 !== undefined &&
+      VERIFIED_RELEASE_BINARY_SHA256.has(fullFileSha256);
+
     if (
       !isBenignGradleWrapper &&
+      !isCryptographicallyVerifiedHelper &&
       (isExecutableMagic(magic) || SUSPICIOUS_COMMITTED_BINARY_EXTENSIONS.has(ext))
     ) {
       // Avoid flagging tiny .bin test fixtures unless magic bytes confirm executable
@@ -237,23 +428,23 @@ export function scanBinariesAndArchives(repo: VirtualRepo): RawFinding[] {
         continue;
       }
 
-      // Standalone helper binary under bin/ or tools/ without suspicious Windows/addon extension or fork injection
-      // is graded MEDIUM (+45, matching SCAN_RULES_SPEC.md baseline) so developer release helpers like Sparkle's
-      // `bin/sign_update` trigger an honest "review before running" caution rather than a HIGH malware alarm.
-      const lowerPath = file.path.toLowerCase();
-      const isStandardHelperBinDir =
-        !file.isForkModified &&
-        ext === "" &&
-        (lowerPath.startsWith("bin/") || lowerPath.startsWith("tools/") || lowerPath.includes("/bin/"));
-      const binSeverity = isStandardHelperBinDir ? "medium" : "high";
-      const binWeight = isStandardHelperBinDir ? 45 : 60;
+      const bundledGroupDir = !file.isForkModified
+        ? resolveBundledHelperGroupDir(file.path, ext, declaredResourceDirs, autoRunHookBlob)
+        : null;
+
+      if (bundledGroupDir) {
+        const list = bundledHelperGroups.get(bundledGroupDir) ?? [];
+        list.push({ file, ext, magic });
+        bundledHelperGroups.set(bundledGroupDir, list);
+        continue;
+      }
 
       findings.push(
         createRawFinding({
           ruleId: "BIN-001",
-          severity: binSeverity,
+          severity: "high",
           layer: 1,
-          weight: binWeight,
+          weight: 60,
           title: `Tệp nhị phân biên dịch sẵn không có mã nguồn kiểm chứng (${magic ?? ext})`,
           file: file.path,
           line: 1,
@@ -262,7 +453,7 @@ export function scanBinariesAndArchives(repo: VirtualRepo): RawFinding[] {
             {
               num: 1,
               text: `[Binary File] ${file.path} (${file.sizeBytes} bytes, magic: ${magic ?? "unknown"})`,
-              highlight: binSeverity,
+              highlight: "high",
               xrayBadge: { label: "Unverified Binary", tone: "warning" },
             },
           ],
@@ -307,6 +498,79 @@ export function scanBinariesAndArchives(repo: VirtualRepo): RawFinding[] {
         })
       );
     }
+  }
+
+  // Emit consolidated MEDIUM caution findings for dedicated helper/runtime binary directories
+  for (const [groupDir, items] of bundledHelperGroups.entries()) {
+    if (items.length === 1) {
+      const { file, ext, magic } = items[0];
+      findings.push(
+        createRawFinding({
+          ruleId: "BIN-001",
+          severity: "medium",
+          layer: 1,
+          weight: 45,
+          title: `Tệp nhị phân biên dịch sẵn không có mã nguồn kiểm chứng (${magic ?? ext})`,
+          file: file.path,
+          line: 1,
+          tag: "Precompiled Binary",
+          code: [
+            {
+              num: 1,
+              text: `[Binary File] ${file.path} (${file.sizeBytes} bytes, magic: ${magic ?? "unknown"})`,
+              highlight: "medium",
+              xrayBadge: { label: "Unverified Binary", tone: "warning" },
+            },
+          ],
+          decoded: `Tệp nhị phân biên dịch sẵn ${file.path} (${magic ?? ext}), không thể kiểm chứng hành vi chỉ bằng đọc mã nguồn.`,
+          reason:
+            "[Rule BIN-001] Kho mã nguồn đính kèm trực tiếp tệp thực thi công cụ hỗ trợ trong thư mục bin/tools. Hãy kiểm tra nguồn gốc hoặc chữ ký số của tệp trước khi chạy trực tiếp.",
+        })
+      );
+      continue;
+    }
+
+    const sortedItems = [...items].sort((a, b) => {
+      const aPrimary = a.ext === ".exe" || a.ext === "" ? 0 : 1;
+      const bPrimary = b.ext === ".exe" || b.ext === "" ? 0 : 1;
+      if (aPrimary !== bPrimary) return aPrimary - bPrimary;
+      return a.file.path.length - b.file.path.length;
+    });
+    const primary = sortedItems[0];
+    const previewLines = sortedItems.slice(0, 6).map((item, idx) => ({
+      num: idx + 1,
+      text: `[Bundled Binary] ${item.file.path} (${item.file.sizeBytes} bytes, ${item.magic ?? item.ext})`,
+      highlight: idx === 0 ? ("medium" as const) : undefined,
+      xrayBadge:
+        idx === 0
+          ? ({ label: `${items.length} Bundled Binaries`, tone: "warning" } as const)
+          : undefined,
+    }));
+    if (sortedItems.length > 6) {
+      previewLines.push({
+        num: 7,
+        text: `... cùng ${sortedItems.length - 6} tệp thư viện runtime đi kèm khác trong ${groupDir}/`,
+        highlight: undefined,
+        xrayBadge: undefined,
+      });
+    }
+
+    findings.push(
+      createRawFinding({
+        ruleId: "BIN-001",
+        severity: "medium",
+        layer: 1,
+        weight: 42,
+        title: `Cụm công cụ / runtime nhị phân đóng gói sẵn tại ${groupDir}/ (${items.length} tệp ${primary.magic ?? primary.ext})`,
+        file: primary.file.path,
+        line: 1,
+        tag: "Bundled Binary Runtime",
+        code: previewLines,
+        decoded: `Thư mục ${groupDir}/ đính kèm ${items.length} tệp nhị phân biên dịch sẵn (chính: ${primary.file.path}), không tự chạy khi clone/install.`,
+        reason:
+          "[Rule BIN-001] Ứng dụng desktop (Electron/Tauri/CLI) thường đóng gói kèm công cụ nhị phân bên thứ ba (như ExifTool, FFmpeg) trong thư mục tài nguyên. Vì trình quét tĩnh không thể dịch ngược toàn bộ binary, hãy đối chiếu mã băm SHA-256 với bản phát hành chính thức của nhà cung cấp.",
+      })
+    );
   }
 
   return findings;

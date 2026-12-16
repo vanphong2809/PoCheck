@@ -1,5 +1,4 @@
-import path from "node:path";
-import type { RawFinding, VirtualRepo } from "@/engine/types";
+import { findPrimaryReadmeFile, type RawFinding, type VirtualRepo } from "@/engine/types";
 import { deterministicDecodePayload } from "./deterministicDecoder";
 
 export interface HotspotSlice {
@@ -55,7 +54,7 @@ export function buildHotspotBundle(
   repo: VirtualRepo,
   rawFindings: RawFinding[]
 ): HotspotBundle {
-  const readmeFile = repo.files.find((f) => /^readme(\.[a-z0-9]+)?$/i.test(path.basename(f.path)));
+  const readmeFile = findPrimaryReadmeFile(repo);
   const readmeExcerpt = (readmeFile?.content ?? "(Không có tệp README.md)").slice(0, MAX_README_CHARS);
 
   const fileMap = new Map(repo.files.map((f) => [f.path, f]));

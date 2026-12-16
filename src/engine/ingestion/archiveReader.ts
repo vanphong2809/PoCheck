@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import path from "node:path";
 import zlib from "node:zlib";
 import {
@@ -384,6 +385,9 @@ export function extractZipBufferToVirtualRepo(
     totalBytes += rawData.length;
     const magicInfo = detectBinaryMagic(rawData);
     const binary = magicInfo.isBinary || isBufferLikelyBinary(rawData);
+    const fullSha256 = binary
+      ? crypto.createHash("sha256").update(rawData).digest("hex")
+      : undefined;
     const keptBuf = binary
       ? rawData.subarray(0, MAX_BINARY_SAMPLE_BYTES)
       : rawData.subarray(0, MAX_TEXT_FILE_BYTES);
@@ -393,6 +397,7 @@ export function extractZipBufferToVirtualRepo(
       sizeBytes: rawData.length,
       isBinary: binary,
       buffer: keptBuf,
+      sha256: fullSha256,
       content:
         !binary && rawData.length <= MAX_TEXT_FILE_BYTES ? keptBuf.toString("utf8") : undefined,
       magicType: magicInfo.magicType ?? (binary ? "unknown-binary" : undefined),

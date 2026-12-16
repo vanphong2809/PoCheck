@@ -16,6 +16,7 @@ import { computeRiskScore } from "@/engine/scoring/riskScorer";
 import type { RawFinding, VirtualRepo } from "@/engine/types";
 import type {
   FileTreeItem,
+  Finding,
   LayerStatus,
   PipelineLogEntry,
   ScanReport,
@@ -101,7 +102,10 @@ export function buildDockerSandboxCommand(repo: VirtualRepo): string {
   ].join("\n");
 }
 
-function buildFileTreeItems(repo: VirtualRepo, findings: RawFinding[]): FileTreeItem[] {
+function buildFileTreeItems(
+  repo: VirtualRepo,
+  findings: Array<Pick<Finding, "file" | "severity" | "tag">>
+): FileTreeItem[] {
   const statusByPath = new Map<string, { status: FileTreeItem["status"]; badge: string }>();
 
   for (const f of findings) {
@@ -257,7 +261,7 @@ export async function runScanOnVirtualRepo(
   // SCORING & REPORT ASSEMBLY
   // ------------------------------------------------------------------
   const scored = computeRiskScore(allRawFindings, dispatch.adjudication);
-  const tree = buildFileTreeItems(repo, allRawFindings);
+  const tree = buildFileTreeItems(repo, scored.findings);
   const suspiciousFilesCount = tree.filter((t) => t.status !== "clean").length;
 
   const isLocalUpload =

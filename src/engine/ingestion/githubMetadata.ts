@@ -91,18 +91,39 @@ async function fetchJsonSafe<T>(url: string, headers: Record<string, string>): P
   ok: boolean;
   status: number;
   data?: T;
+  linkHeader?: string | null;
   rateLimited?: boolean;
 }> {
   const res = await fetch(url, { headers, cache: "no-store" });
   const remaining = res.headers.get("x-ratelimit-remaining");
+  const linkHeader = res.headers.get("link");
   if (res.status === 403 && remaining === "0") {
-    return { ok: false, status: res.status, rateLimited: true };
+    return { ok: false, status: res.status, linkHeader, rateLimited: true };
   }
   if (!res.ok) {
-    return { ok: false, status: res.status };
+    return { ok: false, status: res.status, linkHeader };
   }
   const data = (await res.json()) as T;
-  return { ok: true, status: res.status, data };
+  return { ok: true, status: res.status, data, linkHeader };
+}
+
+/**
+ * Extract exact total commit count from GitHub's `per_page=1` pagination `Link` header:
+ * `<https://api.github.com/repositories/.../commits?sha=main&per_page=1&page=549>; rel="last"`
+ */
+export function parseTotalCountFromLinkHeader(
+  linkHeader: string | null | undefined,
+  fallbackCount: number
+): number {
+  if (!linkHeader) return fallbackCount;
+  const lastMatch = /[?&]page=(\d+)[^>]*>;\s*rel="last"/i.exec(linkHeader);
+  if (lastMatch) {
+    const parsed = Number.parseInt(lastMatch[1], 10);
+    if (Number.isFinite(parsed) && parsed > fallbackCount) {
+      return parsed;
+    }
+  }
+  return fallbackCount;
 }
 
 interface GitHubRepoApiResponse {
@@ -171,7 +192,7 @@ export async function fetchGitHubMetadata(
       headers
     ),
     fetchJsonSafe<GitHubCommitApiResponse[]>(
-      `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/commits?sha=${encodeURIComponent(branch)}&per_page=10`,
+      `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/commits?sha=${encodeURIComponent(branch)}&per_page=1`,
       headers
     ),
     repoData.fork && options.enableForkDiff && repoData.parent
@@ -197,6 +218,9 @@ export async function fetchGitHubMetadata(
 
   const commits = commitsRes.ok && Array.isArray(commitsRes.data) ? commitsRes.data : [];
   const commitSha = commits[0]?.sha ? commits[0].sha.slice(0, 7) : "HEAD";
+  const totalCommitCount = commitsRes.ok
+    ? parseTotalCountFromLinkHeader(commitsRes.linkHeader, commits.length)
+    : undefined;
 
   const forkModifiedFiles =
     compareRes.ok && Array.isArray(compareRes.data?.files)
@@ -221,7 +245,7 @@ export async function fetchGitHubMetadata(
     forkModifiedFiles,
     ownerCreatedAt: userRes.data?.created_at,
     ownerAccountAgeDays,
-    recentCommitCount: commits.length,
+    recentCommitCount: totalCommitCount,
     description: repoData.description || undefined,
     topics: Array.isArray(repoData.topics) ? repoData.topics : [],
   };

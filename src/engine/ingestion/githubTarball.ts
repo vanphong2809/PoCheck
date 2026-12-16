@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import zlib from "node:zlib";
 import tar from "tar-stream";
@@ -141,6 +142,7 @@ export async function extractTarGzBufferToVirtualRepo(
       }
 
       const chunks: Buffer[] = [];
+      const sha256Hasher = crypto.createHash("sha256");
       let fileSize = 0;
       let capturedBytes = 0;
       const maxCapture = MAX_TEXT_FILE_BYTES;
@@ -149,6 +151,7 @@ export async function extractTarGzBufferToVirtualRepo(
         const chunk = Buffer.isBuffer(rawChunk)
           ? rawChunk
           : Buffer.from(rawChunk as Uint8Array);
+        sha256Hasher.update(chunk);
         fileSize += chunk.length;
         if (capturedBytes < maxCapture) {
           const remaining = maxCapture - capturedBytes;
@@ -159,6 +162,7 @@ export async function extractTarGzBufferToVirtualRepo(
 
       stream.on("end", () => {
         const rawBuf = Buffer.concat(chunks);
+        const fullSha256 = sha256Hasher.digest("hex");
         const magicInfo = detectBinaryMagic(rawBuf);
 
         const storedBuf = magicInfo.isBinary
@@ -172,6 +176,7 @@ export async function extractTarGzBufferToVirtualRepo(
           sizeBytes: fileSize,
           isBinary: magicInfo.isBinary,
           buffer: storedBuf,
+          sha256: fullSha256,
           magicType: magicInfo.magicType,
           isEncryptedArchive: magicInfo.isEncryptedArchive,
           isForkModified: forkModifiedSet.has(relativePath),

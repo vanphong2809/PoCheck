@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { RawFinding, VirtualRepo } from "@/engine/types";
+import { findPrimaryReadmeFile, type RawFinding, type VirtualRepo } from "@/engine/types";
 
 export type ProjectCapabilityProfile =
   | "STATIC_UI_FRONTEND"
@@ -17,6 +17,34 @@ export interface PurposeMatchResult {
   confidenceLabel: string;
 }
 
+const README_LANGUAGE_LABELS_RE =
+  /(?:English|简体中文|繁體中文|中文|Русский|Português|Español|Tiếng Việt|日本語|한국어|Français|Deutsch|العربية|Türkçe|Українська|Italiano)/gi;
+
+/**
+ * Detect README translation / quick-link navigation bars (e.g. "English | 简体中文 | Русский | Українська",
+ * "Interface translations · 简体中文 / English / Português / Русский / Tiếng Việt",
+ * or "Download · Install guide · Build from source · Security") so we extract the actual project description.
+ */
+function isReadmeNavOrLanguageBar(cleanedLine: string): boolean {
+  const pipeParts = cleanedLine.split(/\s*\|\s*/).filter(Boolean);
+  if (pipeParts.length >= 3 && pipeParts.every((seg) => seg.length <= 28)) {
+    return true;
+  }
+  const dotParts = cleanedLine.split(/\s*(?:·|•|&nbsp;·&nbsp;)\s*/).filter(Boolean);
+  if (dotParts.length >= 3 && dotParts.every((seg) => seg.length <= 28)) {
+    return true;
+  }
+  const slashParts = cleanedLine.split(/\s+\/\s+/).filter(Boolean);
+  if (slashParts.length >= 4 && slashParts.every((seg) => seg.length <= 40)) {
+    return true;
+  }
+  const langHits = cleanedLine.match(README_LANGUAGE_LABELS_RE);
+  if (langHits && langHits.length >= 3) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Strip badges, HTML tags, and noisy markdown formatting to get clean project description.
  */
@@ -27,16 +55,18 @@ function extractCleanReadmeSummary(readmeContent: string): string {
   for (const raw of lines) {
     const line = raw.trim();
     if (!line) continue;
-    // Skip HTML comments, badges, images, horizontal rules, code fences
+    // Skip HTML comments, badges, images, standalone HTML layout tags, horizontal rules, code fences
     if (
       line.startsWith("<!--") ||
       line.startsWith("![") ||
       line.startsWith("[![") ||
       line.startsWith("<img") ||
-      line.startsWith("<p align") ||
-      line.startsWith("</p>") ||
-      line.startsWith("<div") ||
-      line.startsWith("</div>") ||
+      line.startsWith("<picture") ||
+      line.includes("img.shields.io") ||
+      line.includes("trendshift.io") ||
+      /^<\/?(?:p|div|center|br|hr|picture|source|table|thead|tbody|tr|td|th|span)\b[^>]*>$/i.test(
+        line
+      ) ||
       line.startsWith("```") ||
       /^[-*_]{3,}$/.test(line)
     ) {
@@ -44,16 +74,20 @@ function extractCleanReadmeSummary(readmeContent: string): string {
     }
 
     const cleaned = line
-      .replace(/^#+\s*/, "")
+      .replace(/^(?:#+|>+)\s*/, "")
       .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
       .replace(/<[^>]+>/g, "")
+      .replace(/&nbsp;/gi, " ")
       .replace(/`([^`]+)`/g, "$1")
       .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/\s+/g, " ")
       .trim();
 
-    if (cleaned.length >= 8) {
-      paragraphs.push(cleaned);
+    if (cleaned.length < 8 || isReadmeNavOrLanguageBar(cleaned)) {
+      continue;
     }
+
+    paragraphs.push(cleaned);
     if (paragraphs.length >= 2 || paragraphs.join(" ").length >= 220) {
       break;
     }
@@ -133,7 +167,7 @@ export function matchRepoPurpose(
   repo: VirtualRepo,
   findings: RawFinding[]
 ): PurposeMatchResult {
-  const readmeFile = repo.files.find((f) => /^readme(\.[a-z0-9]+)?$/i.test(path.basename(f.path)));
+  const readmeFile = findPrimaryReadmeFile(repo);
   const readmeSummary = readmeFile?.content ? extractCleanReadmeSummary(readmeFile.content) : "";
   const manifest = extractManifestDescription(repo);
   const metaDesc = repo.metadata.description?.trim() ?? "";
@@ -173,10 +207,20 @@ export function matchRepoPurpose(
     "EXFIL-005",
     "DEP-001",
     "DEP-003",
-    "BIN-001",
   ]);
 
-  const hasHardContradiction = criticalOrHigh.some((f) => hardContradictionRules.has(f.ruleId));
+  const hasDisguisedOrSuspiciousBinaryContradiction = criticalOrHigh.some(
+    (f) =>
+      f.ruleId === "BIN-001" &&
+      (f.severity === "critical" ||
+        f.tag === "Disguised Executable" ||
+        repo.metadata.isFork ||
+        profile === "STATIC_UI_FRONTEND")
+  );
+
+  const hasHardContradiction =
+    criticalOrHigh.some((f) => hardContradictionRules.has(f.ruleId)) ||
+    hasDisguisedOrSuspiciousBinaryContradiction;
   const hasWebhookOrC2 = criticalOrHigh.some((f) => f.ruleId === "EXFIL-003");
   const claimsOffline = /\b(offline|local-only|no\s*telemetry|pure\s*css|static\s*ui|client-only)\b/i.test(
     combinedText

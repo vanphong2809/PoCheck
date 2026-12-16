@@ -36,6 +36,7 @@ export function ReportView({
   const [activeTab, setActiveTab] = useState<ReportTabName>("findings");
   const meta = getSeverityMeta(report.level);
   const isAiMode = report.adjudicatorMode === "gemini-ai";
+  const isDemoReport = report.id.startsWith("demo-");
 
   const tabBtnClass = (tab: ReportTabName) =>
     activeTab === tab
@@ -82,6 +83,24 @@ export function ReportView({
           </button>
         </div>
       </div>
+
+      {isDemoReport && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong>BÁO CÁO MẪU MINH HỌA (DEMO):</strong> Dữ liệu của{" "}
+            <code className="font-mono text-amber-100">{report.repo}</code> dùng để minh họa giao
+            diện. Để kiểm tra repo thật, hãy bấm <strong>Quay lại trang quét</strong> và nhập link
+            GitHub cần quét.
+          </span>
+          <button
+            type="button"
+            onClick={onBackToScanner}
+            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-semibold transition-colors"
+          >
+            Quét repo thật →
+          </button>
+        </div>
+      )}
 
       {/* Verdict Banner */}
       <div

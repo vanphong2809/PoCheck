@@ -465,4 +465,239 @@ static func isChromiumDataFolder(_ folder: URL) -> Bool {
     expect(report.level).toBe("medium");
     expect(report.score).toBe(45);
   });
+
+  it("Regression (purge-app full live case): AllowlistAuditTests & MissedSafeCachesTests ('Login Data' + distant Data(contentsOf:) + '.sqlite' string) + verified Sparkle 2.9.4 SHA-256 bin/sign_update -> 0/100 CLEAN", async () => {
+    const padding = Array.from({ length: 80 }, (_, i) => `// spacer line ${i + 1}`).join("\n");
+    const allowlistAuditTestsSwift = `
+import Foundation
+import Testing
+
+func loadManifestFixture(_ url: URL) throws -> Data {
+    return try Data(contentsOf: url)
+}
+
+${padding}
+
+@Test(arguments: [
+    ".gemini/antigravity-browser-profile/Default",
+    ".gemini/antigravity-browser-profile/Default/Login Data",
+    ".gemini/antigravity-browser-profile/Default/Cookies",
+    "Library/Application Support/Google/Chrome/Default/Service Worker/ScriptCache",
+])
+func neighboursStayOut(relative: String) {
+    #expect(relative != "")
+}
+`;
+    const missedSafeCachesTestsSwift = `
+import Foundation
+import Testing
+
+@Test
+func chromeDataFolderAndProfileCachesAreListed() throws {
+    let files = [
+        "Chrome Beta/Local State",
+        "Chrome Beta/Default/Login Data",
+        "Chrome Beta/Default/Cookies",
+        "Library/Application Support/Google/Chrome/Default/GPUCache",
+    ]
+    #expect(files.count == 4)
+}
+
+${padding}
+
+let quickLookThumb = "/tmp/com.apple.QuickLook.thumbnailcache/index.sqlite"
+`;
+    const machoUniversalHeader = Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x02]);
+    const verifiedSparkleSignUpdate: VirtualFile = {
+      path: "bin/sign_update",
+      sizeBytes: 1378608,
+      isBinary: true,
+      buffer: machoUniversalHeader,
+      sha256: "bfb52400c3da18bb4c251ac4818c2c2e1e31c2e649a45b31c11109b6e57b34ad",
+      magicType: "macho-macos",
+    };
+
+    const multilingualReadme = `
+<div align="center">
+  <h1>Purge</h1>
+  <p><b>Free up your Mac. Safely.</b></p>
+  <p>English | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ru.md">Русский</a> | <a href="README.uk.md">Українська</a></p>
+  <p>A free, open-source native Mac app that clears the cache and junk your Mac piles up on its own.</p>
+</div>
+`;
+
+    const repo = makeCleanRepo(
+      [
+        makeFile("README.md", multilingualReadme),
+        makeFile("PurgeTests/AllowlistAuditTests.swift", allowlistAuditTestsSwift),
+        makeFile("PurgeTests/MissedSafeCachesTests.swift", missedSafeCachesTestsSwift),
+        verifiedSparkleSignUpdate,
+      ],
+      {
+        repo: "purge-app",
+        fullName: "jithin-sabu/purge-app",
+        primaryLanguage: "Swift",
+        ownerAccountAgeDays: 1603,
+        recentCommitCount: 549,
+      }
+    );
+
+    const report = await runScanOnVirtualRepo(repo, settings, { geminiOptions });
+    expect(report.findings).toHaveLength(0);
+    expect(report.score).toBe(0);
+    expect(report.level).toBe("low");
+    expect(report.aiSummary.purposeMismatch).toBe(false);
+    expect(report.kpis.files).toBe("0 nghi vấn / 4 file");
+    if (!useMockAi) {
+      expect(report.aiSummary.claimed).not.toContain("简体中文");
+      expect(report.aiSummary.claimed).toContain("open-source native Mac app");
+    }
+  });
+
+  it("Regression (apkstart): CDP helper class method `async eval(expression)` + `c.eval()` + `fs.writeFileSync(out, Buffer.from(r.data, 'base64'))` + RegExp `.exec()` + `/` language bar -> 0/100 CLEAN", async () => {
+    const cdpMjs = `
+import fs from "node:fs";
+
+class Cdp {
+  constructor(ws) { this.ws = ws; }
+  send(method, params = {}) { return Promise.resolve({ data: "", result: { value: 1 } }); }
+
+  async eval(expression) {
+    const r = await this.send("Runtime.evaluate", { expression, returnByValue: true });
+    return r.result?.value;
+  }
+
+  async shot(out) {
+    const r = await this.send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(out, Buffer.from(r.data, "base64"));
+    return out;
+  }
+}
+
+async function runCli(c, expr) {
+  const re = /^([a-z]+)=(.+)$/i;
+  const matched = re.exec(expr);
+  const label = String.fromCharCode(65 + (matched ? 1 : 0));
+  const value = await c.eval(expr);
+  return { label, value };
+}
+export { Cdp, runCli };
+`;
+    const apkstartReadme = `
+# ApkStart
+
+[Interface translations / Traduções da interface](docs/I18N.md) · 简体中文 / English / Português (Brasil) / Русский / Tiếng Việt / Español / 日本語 / 한국어
+
+**Windows 上的安卓应用运行器 —— 让安卓应用像 Windows 原生软件一样被安装和使用。**
+`;
+
+    const repo = makeCleanRepo(
+      [
+        makeFile("README.md", apkstartReadme),
+        makeFile("scripts/cdp.mjs", cdpMjs),
+      ],
+      {
+        repo: "apkstart",
+        fullName: "RoutineMiku/apkstart",
+        primaryLanguage: "JavaScript",
+        ownerAccountAgeDays: 2734,
+        recentCommitCount: 178,
+      }
+    );
+
+    const report = await runScanOnVirtualRepo(repo, settings, { geminiOptions });
+    expect(report.findings).toHaveLength(0);
+    expect(report.score).toBe(0);
+    expect(report.level).toBe("low");
+    expect(report.aiSummary.purposeMismatch).toBe(false);
+    if (!useMockAi) {
+      expect(report.aiSummary.claimed).not.toContain("Traduções da interface");
+      expect(report.aiSummary.claimed).toContain("Windows 上的安卓应用运行器");
+    }
+  });
+
+  it("Regression (exifcleaner): prioritizes root README.md over nested .resources/.../README, verifies ExifTool 13.59 SHA-256 -> CLEAN, and consolidates unverified Electron extraResources runtime as 1 MEDIUM caution (NEVER 78 HIGH)", async () => {
+    const peHeader = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]);
+    const pkgJson = JSON.stringify({
+      name: "exifcleaner",
+      description: "Clean exif metadata from images, media files, and PDF documents",
+      scripts: { postinstall: "electron-builder install-app-deps" },
+      devDependencies: { "electron-builder": "^26.8.1" },
+      build: {
+        win: {
+          extraResources: [{ from: ".resources/win/bin", to: "win/bin", filter: ["**/*"] }],
+        },
+      },
+    });
+
+    // A. Verified SHA-256 ExifTool 13.59 binaries -> 0/100 CLEAN
+    const verifiedRepo = makeCleanRepo(
+      [
+        // Nested vendor README intentionally placed BEFORE root README.md (ASCII '.' < 'R')
+        makeFile(".resources/nix/lib/Image/ExifTool/README", "File: Image/ExifTool/README\nDescription: ExifTool support modules documentation"),
+        makeFile("README.md", "# <img src=\"static/icon.svg\"> ExifCleaner\n> Desktop app to clean metadata from supported images, media files, and PDFs."),
+        makeFile("package.json", pkgJson),
+        {
+          path: ".resources/win/bin/exiftool.exe",
+          sizeBytes: 56832,
+          isBinary: true,
+          buffer: peHeader,
+          sha256: "5404a3c38f094ca1ea5e73811b9f2bdcfec9c4a574484dc33229046be8919dfd",
+          magicType: "pe-windows",
+        },
+        {
+          path: ".resources/win/bin/exiftool_files/lib/auto/B/B.xs.dll",
+          sizeBytes: 81920,
+          isBinary: true,
+          buffer: peHeader,
+          sha256: "b2e387f3165db585b2aa78b0076cf7d9c540fd2c8d2f1e35cb20e0bded7c2eb8",
+          magicType: "pe-windows",
+        },
+      ],
+      { repo: "exifcleaner", fullName: "szTheory/exifcleaner", primaryLanguage: "TypeScript" }
+    );
+
+    const verifiedReport = await runScanOnVirtualRepo(verifiedRepo, settings, { geminiOptions });
+    expect(verifiedReport.findings).toHaveLength(0);
+    expect(verifiedReport.score).toBe(0);
+    expect(verifiedReport.level).toBe("low");
+    expect(verifiedReport.aiSummary.purposeMismatch).toBe(false);
+    if (!useMockAi) {
+      expect(verifiedReport.aiSummary.claimed).toContain("Desktop app to clean metadata");
+      expect(verifiedReport.aiSummary.claimed).not.toContain("Image/ExifTool/README");
+    }
+
+    // B. Unverified future/third-party bundled runtime in declared Electron extraResources -> 1 consolidated MEDIUM (42), purposeMismatch = false
+    const unverifiedBundledRepo = makeCleanRepo(
+      [
+        makeFile(".resources/nix/lib/Image/ExifTool/README", "File: Image/ExifTool/README"),
+        makeFile("README.md", "# ExifCleaner\n> Desktop app to clean metadata from supported images, media files, and PDFs."),
+        makeFile("package.json", pkgJson),
+        {
+          path: ".resources/win/bin/custom-tool.exe",
+          sizeBytes: 50000,
+          isBinary: true,
+          buffer: peHeader,
+          sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+          magicType: "pe-windows",
+        },
+        ...Array.from({ length: 10 }, (_, idx): VirtualFile => ({
+          path: `.resources/win/bin/lib/mod${idx}.dll`,
+          sizeBytes: 24000,
+          isBinary: true,
+          buffer: peHeader,
+          sha256: `222222222222222222222222222222222222222222222222222222222222220${idx}`,
+          magicType: "pe-windows",
+        })),
+      ],
+      { repo: "exifcleaner", fullName: "szTheory/exifcleaner", primaryLanguage: "TypeScript" }
+    );
+
+    const bundledReport = await runScanOnVirtualRepo(unverifiedBundledRepo, settings, { geminiOptions });
+    expect(bundledReport.findings).toHaveLength(1);
+    expect(bundledReport.findings[0].severity).toBe("medium");
+    expect(bundledReport.level).toBe("medium");
+    expect(bundledReport.score).toBe(42);
+    expect(bundledReport.aiSummary.purposeMismatch).toBe(false);
+  });
 });

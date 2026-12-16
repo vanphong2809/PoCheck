@@ -27,6 +27,8 @@ export interface VirtualFile {
   isBinary: boolean;
   /** Raw bytes (capped to safe limits for large binaries) */
   buffer: Buffer;
+  /** Full-file SHA-256 hex digest (computed during streaming ingestion before sample truncation) */
+  sha256?: string;
   /** UTF-8 decoded text content when !isBinary and size <= MAX_TEXT_FILE_BYTES */
   content?: string;
   magicType?: BinaryMagicType;
@@ -120,6 +122,42 @@ export function buildCodeSnippet(
     });
   }
   return result;
+}
+
+/**
+ * Locate the repository's primary root README (e.g. `README.md`), avoiding nested vendor/library
+ * README files (such as `.resources/nix/lib/Image/ExifTool/README`) that sort earlier in ASCII order.
+ */
+export function findPrimaryReadmeFile(repo: VirtualRepo): VirtualFile | undefined {
+  const rootMd = repo.files.find(
+    (f) => !f.path.includes("/") && /^readme\.(?:md|mdx|markdown)$/i.test(f.path)
+  );
+  if (rootMd) return rootMd;
+
+  const rootAny = repo.files.find(
+    (f) => !f.path.includes("/") && /^readme(?:\.[a-z0-9_-]+)?$/i.test(f.path)
+  );
+  if (rootAny) return rootAny;
+
+  const candidates = repo.files.filter((f) => {
+    const base = f.path.split("/").pop() ?? "";
+    return /^readme(?:\.[a-z0-9_-]+)?$/i.test(base);
+  });
+  if (candidates.length === 0) return undefined;
+
+  return [...candidates].sort((a, b) => {
+    const aVendor = /(?:^|\/)(?:\.|vendor|third_party|node_modules|lib)\b/i.test(a.path) ? 1 : 0;
+    const bVendor = /(?:^|\/)(?:\.|vendor|third_party|node_modules|lib)\b/i.test(b.path) ? 1 : 0;
+    if (aVendor !== bVendor) return aVendor - bVendor;
+
+    const aDepth = a.path.split("/").length;
+    const bDepth = b.path.split("/").length;
+    if (aDepth !== bDepth) return aDepth - bDepth;
+
+    const aMd = /\.md$/i.test(a.path) ? 0 : 1;
+    const bMd = /\.md$/i.test(b.path) ? 0 : 1;
+    return aMd - bMd;
+  })[0];
 }
 
 /**

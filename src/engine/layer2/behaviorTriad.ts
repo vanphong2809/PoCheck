@@ -154,15 +154,16 @@ function maskStandaloneDocstrings(content: string): string {
   );
 }
 
-function findFirstMatch(
+function findAllMatches(
   content: string,
   regex: RegExp,
   skipComments = true
-): { match: RegExpExecArray; line: number; lineText: string } | null {
+): Array<{ match: RegExpExecArray; line: number; lineText: string }> {
   const searchTarget = skipComments ? maskStandaloneDocstrings(content) : content;
   const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
   const re = new RegExp(regex.source, flags);
   const lines = content.split(/\r?\n/);
+  const matches: Array<{ match: RegExpExecArray; line: number; lineText: string }> = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(searchTarget)) !== null) {
     const line = getLineNumberAtIndex(searchTarget, m.index);
@@ -171,22 +172,160 @@ function findFirstMatch(
       if (m[0].length === 0) re.lastIndex++;
       continue;
     }
-    return { match: m, line, lineText };
+    matches.push({ match: m, line, lineText });
+    if (m[0].length === 0) re.lastIndex++;
   }
-  return null;
+  return matches;
+}
+
+function findFirstMatch(
+  content: string,
+  regex: RegExp,
+  skipComments = true
+): { match: RegExpExecArray; line: number; lineText: string } | null {
+  return findAllMatches(content, regex, skipComments)[0] ?? null;
+}
+
+/**
+ * Requires BOTH a standard test file path AND actual unit-test framework assertions/decorators,
+ * preventing attackers from bypassing rules merely by placing standalone scripts under `tests/`.
+ */
+function isAutomatedTestSuiteFile(filePath: string, content: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/");
+  const hasTestPath =
+    /(?:^|\/)(?:__tests__|tests?|specs?|[^/]+Tests?)\//i.test(normalized) ||
+    /(?:[._-](?:test|spec)s?|Tests?)\.(?:[jt]sx?|mjs|cjs|py|rs|go|java|kt|cs|swift|rb|php)$/i.test(
+      normalized
+    ) ||
+    /(?:^|\/)test_[^/]+\.py$/i.test(normalized);
+  if (!hasTestPath) return false;
+
+  return /(?:@Test\b|#expect\s*\(|XCTAssert|\b(?:describe|it|test)\s*\(\s*['"`]|\bexpect\s*\([^)\n]*\)\.(?:to|not)\b|\bdef\s+test_[a-zA-Z0-9_]+\s*\(|\bfunc\s+Test[A-Z][a-zA-Z0-9_]*\s*\()/m.test(
+    content
+  );
+}
+
+/**
+ * Distinguish function/class method declarations (e.g. `async eval(expression) {`, `def eval(self, x):`)
+ * from actual dynamic code execution calls (`eval(payload)`).
+ */
+function isFunctionOrMethodDeclarationLine(lineText: string, fnName: "eval" | "exec" | "execSync"): boolean {
+  if (new RegExp(`^\\s*(?:async\\s+)?def\\s+${fnName}\\s*\\(`).test(lineText)) {
+    return true;
+  }
+  if (new RegExp(`\\bfunction\\s*\\*?\\s*${fnName}\\s*(?:<[^>]+>)?\\s*\\(`).test(lineText)) {
+    return true;
+  }
+  const methodDeclRe = new RegExp(
+    `^\\s*(?:export\\s+)?(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\\s+)*${fnName}\\s*(?:<[^>]+>)?\\s*\\([^;]*\\)\\s*(?::\\s*[^{=;]+)?\\s*\\{`
+  );
+  return methodDeclRe.test(lineText);
+}
+
+/**
+ * Locate genuine dynamic code execution sinks in a file while excluding:
+ *  - Class/object method declarations (`async eval(expression) {`)
+ *  - Member method calls on non-global receivers (`c.eval(...)`, `regex.exec(...)`, `db.exec(...)`)
+ *  - Bare `exec(...)` in JS/TS files that do not import `child_process`
+ */
+function findRealDynamicExecSinks(
+  file: VirtualFile,
+  content: string
+): Array<{ match: RegExpExecArray; line: number; lineText: string }> {
+  const ext = path.extname(file.path).toLowerCase();
+  const isJsTs = /\.(?:[cm]?[jt]sx?)$/.test(ext);
+  const hasNodeChildProcess = isJsTs && /\bchild_process\b/.test(content);
+
+  const candidateRe =
+    /(?:\(\s*0\s*,\s*eval\s*\)\s*\(|\b(?:window|globalThis|global|self|builtins|__builtins__)\.(?:eval|exec)\s*\(|\b(?:child_process|cp)\.(?:exec|execSync)\s*\(|\b(?:vm\.runInThisContext|vm\.runInNewContext|vm\.compileFunction)\s*\(|\bnew\s+Function\s*\(|(?<![.\w$])(?:eval|exec|execSync)\s*\()/g;
+
+  const candidates = findAllMatches(content, candidateRe);
+  return candidates.filter((cand) => {
+    const token = cand.match[0];
+    if (/^(?:exec|execSync)\s*\(/.test(token)) {
+      const fnName = token.startsWith("execSync") ? "execSync" : "exec";
+      if (isFunctionOrMethodDeclarationLine(cand.lineText, fnName)) return false;
+      if (isJsTs && !hasNodeChildProcess) return false;
+    } else if (/^eval\s*\(/.test(token)) {
+      if (isFunctionOrMethodDeclarationLine(cand.lineText, "eval")) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Locate candidate payload-decoding expressions while excluding benign idioms:
+ *  - JWT / JSON config decoding: `JSON.parse(Buffer.from(..., 'base64'))`
+ *  - Binary media / screenshot writes: `fs.writeFileSync(out, Buffer.from(r.data, 'base64'))`
+ *  - Cryptographic digest/key verification (`timingSafeEqual`, `createHmac`, `verify`, `pbkdf2`, `scrypt`)
+ *  - Single-character ASCII label helpers (`String.fromCharCode(65 + i)`)
+ */
+function findRealPayloadDecoders(
+  content: string
+): Array<{ match: RegExpExecArray; line: number; lineText: string; assignedVar?: string }> {
+  const decoderRe =
+    /\b(?:base64\.b64decode|b64decode|zlib\.decompress|lzma\.decompress|bz2\.decompress|marshal\.loads|pickle\.loads|Fernet\s*\(|bytes\.fromhex|atob\s*\(|String\.fromCharCode(?:\.apply)?\s*\(|Buffer\.from\s*\([^)\n]+,\s*(?:["']base64(?:url)?["']|["']hex["']))/g;
+
+  const rawDecoders = findAllMatches(content, decoderRe);
+  const results: Array<{
+    match: RegExpExecArray;
+    line: number;
+    lineText: string;
+    assignedVar?: string;
+  }> = [];
+
+  for (const dec of rawDecoders) {
+    const line = dec.lineText;
+
+    if (/JSON\.parse\s*\(\s*(?:Buffer\.from|atob)\s*\(/.test(line)) {
+      continue;
+    }
+    if (
+      /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|write_bytes)\s*\([^;\n]*\b(?:Buffer\.from|b64decode|base64\.b64decode)\s*\(/.test(
+        line
+      )
+    ) {
+      continue;
+    }
+    if (
+      /\b(?:timingSafeEqual|createHmac|createVerify|verify|pbkdf2Sync|pbkdf2|scryptSync|scrypt)\b/.test(
+        line
+      )
+    ) {
+      continue;
+    }
+    if (
+      dec.match[0].startsWith("String.fromCharCode") &&
+      !/String\.fromCharCode\.apply\b/.test(line) &&
+      !/String\.fromCharCode\s*\(\s*(?:\.\.\.|[^)\n]*,)/.test(line) &&
+      !/\.map\s*\([^)\n]*String\.fromCharCode/.test(line)
+    ) {
+      continue;
+    }
+
+    const assignMatch = /(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*=\s*[^=]/.exec(line);
+    results.push({
+      ...dec,
+      assignedVar: assignMatch?.[1],
+    });
+  }
+
+  return results;
 }
 
 /**
  * OBF-004: Multi-Stage Decoder & Dynamic Execution Sink
  * Guardrails:
  *  - Ignores JSON.parse(Buffer.from(..., 'base64')) (JWT decoding)
- *  - Ignores standalone atob()/Buffer.from() without an execution sink
+ *  - Ignores binary file writes like fs.writeFileSync(out, Buffer.from(data, 'base64'))
+ *  - Ignores method declarations (`async eval(expr) {`) & member calls (`c.eval()`, `regex.exec()`, `db.exec()`)
+ *  - Ignores standalone atob()/Buffer.from() without a connected execution sink
  */
 function scanObf004DynamicExec(file: VirtualFile, content: string): RawFinding | null {
   // 1. Same-line Python nested decode -> exec/eval
   const pyNested = findFirstMatch(
     content,
-    /\b(?:exec|eval)\s*\(\s*(?:compile\s*\(\s*)?(?:zlib\.decompress|lzma\.decompress|bz2\.decompress|base64\.b64decode|b64decode|marshal\.loads|pickle\.loads|codecs\.decode|bytes\.fromhex|Fernet\b)/
+    /(?:(?<![.\w$])|\b(?:builtins|__builtins__)\.)(?:exec|eval)\s*\(\s*(?:compile\s*\(\s*)?(?:zlib\.decompress|lzma\.decompress|bz2\.decompress|base64\.b64decode|b64decode|marshal\.loads|pickle\.loads|codecs\.decode|bytes\.fromhex|Fernet\b)/
   );
   if (pyNested) {
     return createRawFinding({
@@ -212,7 +351,7 @@ function scanObf004DynamicExec(file: VirtualFile, content: string): RawFinding |
   // 2. Same-line JS/TS decode -> eval / new Function / vm.run*
   const jsNested = findFirstMatch(
     content,
-    /\b(?:eval|Function|vm\.runInThisContext|vm\.runInNewContext)\s*\([^)\n]{0,80}(?:atob\s*\(|Buffer\.from\s*\([^)\n]+(?:["']base64["']|["']hex["'])|String\.fromCharCode\s*\(|codePointAt\s*\()/
+    /(?:(?<![.\w$])(?:eval|Function)|\b(?:window|globalThis|global|self)\.eval|\(\s*0\s*,\s*eval\s*\)|\b(?:vm\.runInThisContext|vm\.runInNewContext))\s*\([^)\n]{0,80}(?:atob\s*\(|Buffer\.from\s*\([^)\n]+(?:["']base64(?:url)?["']|["']hex["'])|String\.fromCharCode\s*\(|codePointAt\s*\()/
   );
   if (jsNested) {
     return createRawFinding({
@@ -261,37 +400,48 @@ function scanObf004DynamicExec(file: VirtualFile, content: string): RawFinding |
     });
   }
 
-  // 4. Multi-line Python/JS decoder + dynamic exec sink in the same file
-  const hasDynamicSink = findFirstMatch(
-    content,
-    /\b(?:exec|eval|vm\.runInThisContext|vm\.runInNewContext)\s*\(|new\s+Function\s*\(/
-  );
-  if (hasDynamicSink && !isMinifiedBundle(file)) {
-    const hasDecoder = findFirstMatch(
-      content,
-      /\b(?:base64\.b64decode|b64decode|zlib\.decompress|lzma\.decompress|bz2\.decompress|marshal\.loads|Fernet\s*\(|bytes\.fromhex|atob\s*\(|String\.fromCharCode\s*\(|Buffer\.from\s*\([^)\n]+(?:["']base64["']|["']hex["']))/
-    );
-    // Guardrail: Ensure Buffer.from isn't only inside JSON.parse(...) JWT parsing with unrelated eval
-    if (hasDecoder) {
-      const isJwtOnlyLine = /JSON\.parse\s*\(\s*Buffer\.from\s*\(/.test(hasDecoder.lineText);
-      if (!isJwtOnlyLine) {
-        return createRawFinding({
-          ruleId: "OBF-004",
-          severity: "high",
-          layer: 2,
-          weight: 78,
-          title: `Kết hợp bộ giải mã payload & thực thi động tại ${file.path}`,
-          file: file.path,
-          line: hasDynamicSink.line,
-          tag: "Decoder + Exec Sink",
-          code: buildCodeSnippet(content, hasDynamicSink.line, "high", {
-            label: "DECODER + SINK",
-            tone: "warning",
-          }),
-          decoded: `Phát hiện hàm giải mã (dòng ${hasDecoder.line}) kết hợp thực thi động tại dòng ${hasDynamicSink.line}.`,
-          reason:
-            "File chứa đồng thời bước giải mã dữ liệu (Base64/Hex/Zlib/fromCharCode) và sink thực thi động (eval/exec/new Function). Cần đối chiếu payload trước khi chạy.",
-        });
+  // 4. Multi-line Python/JS decoder + genuine dynamic exec sink connected by variable flow or local scope
+  if (!isMinifiedBundle(file)) {
+    const sinks = findRealDynamicExecSinks(file, content);
+    if (sinks.length > 0) {
+      const decoders = findRealPayloadDecoders(content);
+      if (decoders.length > 0) {
+        const lines = content.split(/\r?\n/);
+        for (const sink of sinks) {
+          const sinkCallWindow = lines
+            .slice(Math.max(0, sink.line - 1), Math.min(lines.length, sink.line + 3))
+            .join("\n");
+
+          const linkedDecoder = decoders.find((dec) => {
+            if (dec.assignedVar) {
+              const escaped = dec.assignedVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              if (new RegExp(`\\b${escaped}\\b`).test(sinkCallWindow)) {
+                return true;
+              }
+            }
+            return Math.abs(sink.line - dec.line) <= 25;
+          });
+
+          if (linkedDecoder) {
+            return createRawFinding({
+              ruleId: "OBF-004",
+              severity: "high",
+              layer: 2,
+              weight: 78,
+              title: `Kết hợp bộ giải mã payload & thực thi động tại ${file.path}`,
+              file: file.path,
+              line: sink.line,
+              tag: "Decoder + Exec Sink",
+              code: buildCodeSnippet(content, sink.line, "high", {
+                label: "DECODER + SINK",
+                tone: "warning",
+              }),
+              decoded: `Phát hiện hàm giải mã (dòng ${linkedDecoder.line}) kết hợp thực thi động tại dòng ${sink.line}.`,
+              reason:
+                "File chứa đồng thời bước giải mã dữ liệu (Base64/Hex/Zlib/fromCharCode) và sink thực thi động (eval/exec/new Function) trong cùng luồng xử lý. Cần đối chiếu payload trước khi chạy.",
+            });
+          }
+        }
       }
     }
   }
@@ -451,57 +601,100 @@ function scanExfil001SystemSecrets(
   return null;
 }
 
+const BROWSER_PROFILE_PATH_RE =
+  /(?:Google(?:\/|\\)+Chrome|BraveSoftware|Microsoft(?:\/|\\)+Edge|Arc(?:\/|\\)+User Data|Firefox(?:\/|\\)+Profiles|User Data(?:\/|\\)+Default|Application Support(?:\/|\\)+Google|AppData(?:\/|\\)+Local(?:\/|\\)+Google|Opera Software|Vivaldi)/i;
+
+/**
+ * Actual DB open / file-content read / file-copy primitives (explicitly excludes `.sqlite` filename suffixes
+ * like `"index.sqlite"` and unrelated `contentsOfDirectory` listings).
+ */
+const VAULT_READ_OR_COPY_RE =
+  /(?:(?<!\.)\bsqlite3?(?:\s*\.\s*(?:connect|open)|_open|\b)(?!\s*['"`])|\b(?:SQLiteDatabase|better-sqlite3|shutil\.copy2?|copyfile|copyFileSync|readFileSync|readFile|createReadStream|open\s*\(|(?:Data|String)\s*\(\s*contentsOf\b|os\.ReadFile|ioutil\.ReadFile|std::fs::(?:read|copy)|File\.Copy|CryptUnprotectData)\b)/i;
+
+const CREDENTIAL_DECRYPT_OR_QUERY_RE =
+  /\b(?:CryptUnprotectData|os_crypt|encrypted_key|password_value|encrypted_value|origin_url|FROM\s+(?:logins|moz_logins|cookies|moz_cookies)|find-generic-password)\b/i;
+
+const REAL_USER_HOME_SOURCE_RE =
+  /\b(?:os\.homedir|expanduser|LOCALAPPDATA|APPDATA|USERPROFILE|NSHomeDirectory|homeDirectoryForCurrentUser)\b|(?:['"`])~(?:\/|\\)/i;
+
 /**
  * EXFIL-002: Browser Credential DB & Crypto Wallet Stealer
  */
-function scanExfil002BrowserAndWallet(file: VirtualFile, content: string): RawFinding | null {
+function scanExfil002BrowserAndWallet(
+  file: VirtualFile,
+  content: string,
+  hasNetwork: boolean
+): RawFinding | null {
+  const maskedContent = maskStandaloneDocstrings(content);
+  const rawLines = maskedContent.split(/\r?\n/);
+  const codeWithoutComments = rawLines.filter((ln) => !isCommentOnlyLine(ln)).join("\n");
+  const isTestSuite = isAutomatedTestSuiteFile(file.path, content);
+
   // 1. Known Crypto Wallet Chrome Extension IDs or local wallet paths
   const walletMatch = findFirstMatch(
     content,
     /\b(?:nkbihfbeogaeaoehlefnkodbefgpgknn|bfnaelmomeimhlpmgjnjophhpkkoljpa|hnfanknocfeofbddgcijnmhnfnkdnaad|ibnejdfjmmkpcnlpebklmnkoeoihofec|acmacodkjbdgmoleebolmdjonilkdbch|bhhhlbepdkbapadjdnnojkbgioiodbic|fhbohimaelbohpjbbldcngcnapndodjp)\b|\.config(?:\/|\\)solana(?:\/|\\)id\.json|exodus\.wallet|Electrum(?:\/|\\)wallets|Ethereum(?:\/|\\)keystore/i
   );
   if (walletMatch) {
-    return createRawFinding({
-      ruleId: "EXFIL-002",
-      severity: "critical",
-      layer: 2,
-      weight: 96,
-      isHardFloor: true,
-      title: `Nhắm mục tiêu ví Crypto / Extension (${walletMatch.match[0]}) tại ${file.path}`,
-      file: file.path,
-      line: walletMatch.line,
-      tag: "Crypto Wallet Stealer",
-      code: buildCodeSnippet(content, walletMatch.line, "critical", {
-        label: "WALLET STEALER",
-        tone: "critical",
-      }),
-      decoded: `Định danh ví tiền mã hóa (MetaMask/Phantom/Solana/Exodus): ${walletMatch.match[0]}`,
-      reason:
-        "Truy tìm ID extension ví Crypto (MetaMask, Phantom...) hoặc tệp khóa riêng tư ví trên máy là dấu hiệu đặc trưng của infostealer (BeaverTail / Atomic Stealer).",
-    });
+    const isInertSafetyTest =
+      isTestSuite && !hasNetwork && !FILE_READ_OR_EXEC_RE.test(codeWithoutComments);
+    if (!isInertSafetyTest) {
+      return createRawFinding({
+        ruleId: "EXFIL-002",
+        severity: "critical",
+        layer: 2,
+        weight: 96,
+        isHardFloor: true,
+        title: `Nhắm mục tiêu ví Crypto / Extension (${walletMatch.match[0]}) tại ${file.path}`,
+        file: file.path,
+        line: walletMatch.line,
+        tag: "Crypto Wallet Stealer",
+        code: buildCodeSnippet(content, walletMatch.line, "critical", {
+          label: "WALLET STEALER",
+          tone: "critical",
+        }),
+        decoded: `Định danh ví tiền mã hóa (MetaMask/Phantom/Solana/Exodus): ${walletMatch.match[0]}`,
+        reason:
+          "Truy tìm ID extension ví Crypto (MetaMask, Phantom...) hoặc tệp khóa riêng tư ví trên máy là dấu hiệu đặc trưng của infostealer (BeaverTail / Atomic Stealer).",
+      });
+    }
   }
 
-  // Strip comment-only lines & docstrings so words like "Google/Chrome" in comments don't count as code paths
-  const codeWithoutComments = maskStandaloneDocstrings(content)
-    .split(/\r?\n/)
-    .filter((ln) => !isCommentOnlyLine(ln))
-    .join("\n");
-
-  const hasBrowserPath =
-    /(?:Google(?:\/|\\)+Chrome|BraveSoftware|Microsoft(?:\/|\\)+Edge|Arc(?:\/|\\)+User Data|Firefox(?:\/|\\)+Profiles|User Data(?:\/|\\)+Default|Application Support(?:\/|\\)+Google|AppData(?:\/|\\)+Local(?:\/|\\)+Google|Opera Software|Vivaldi)/i.test(
-      codeWithoutComments
-    );
+  const hasBrowserPathInFile = BROWSER_PROFILE_PATH_RE.test(codeWithoutComments);
+  if (!hasBrowserPathInFile) {
+    return null;
+  }
 
   // 2A. Direct Browser Password / Autofill SQLite & NSS Vaults (Login Data, Web Data, logins.json, key4.db)
-  const credentialVaultMatch = findFirstMatch(
+  //     Evaluated within a local +/- 25-line scope around EACH match so distant JSON loaders or `.sqlite`
+  //     filename literals 500 lines away in allowlist/cleaner unit tests never cross-trigger false positives.
+  const credentialVaultMatches = findAllMatches(
     content,
     /(?:['"`\/\\])(?:Login Data|Web Data|logins\.json|key4\.db)['"`]/i
   );
-  const hasVaultReadOrCopy =
-    /\b(?:sqlite|shutil\.copy|copy2|copyfile|copyFileSync|readFileSync|readFile|createReadStream|open\s*\(|contentsOf|CryptUnprotectData)\b/i.test(
-      codeWithoutComments
-    );
-  if (credentialVaultMatch && hasBrowserPath && hasVaultReadOrCopy) {
+  for (const credentialVaultMatch of credentialVaultMatches) {
+    const winStart = Math.max(0, credentialVaultMatch.line - 26);
+    const winEnd = Math.min(rawLines.length, credentialVaultMatch.line + 25);
+    const localWindow = rawLines
+      .slice(winStart, winEnd)
+      .filter((ln) => !isCommentOnlyLine(ln))
+      .join("\n");
+
+    if (!VAULT_READ_OR_COPY_RE.test(localWindow)) {
+      continue;
+    }
+
+    // In verified unit-test suites (e.g. disk cleaners testing temp-folder path exclusions so Login Data is NEVER deleted),
+    // require real user-home targeting, credential decryption/SQL query, or network exfiltration.
+    if (
+      isTestSuite &&
+      !hasNetwork &&
+      !REAL_USER_HOME_SOURCE_RE.test(localWindow) &&
+      !CREDENTIAL_DECRYPT_OR_QUERY_RE.test(codeWithoutComments)
+    ) {
+      continue;
+    }
+
     return createRawFinding({
       ruleId: "EXFIL-002",
       severity: "critical",
@@ -524,28 +717,35 @@ function scanExfil002BrowserAndWallet(file: VirtualFile, content: string): RawFi
 
   // 2B. Chromium "Local State" is a generic folder marker in Electron/Chromium apps (e.g. disk cleaners checking fileExists);
   //     only flag when paired with master-key decryption (`os_crypt` / `encrypted_key` / `CryptUnprotectData`).
-  const localStateMatch = findFirstMatch(content, /(?:['"`\/\\])Local State['"`]/i);
-  const extractsMasterKey =
-    /\b(?:os_crypt|encrypted_key|CryptUnprotectData)\b/i.test(codeWithoutComments);
-  if (localStateMatch && hasBrowserPath && extractsMasterKey) {
-    return createRawFinding({
-      ruleId: "EXFIL-002",
-      severity: "critical",
-      layer: 2,
-      weight: 96,
-      isHardFloor: true,
-      title: `Trích xuất khóa giải mã trình duyệt ("Local State" → os_crypt) tại ${file.path}`,
-      file: file.path,
-      line: localStateMatch.line,
-      tag: "Browser MasterKey Stealer",
-      code: buildCodeSnippet(content, localStateMatch.line, "critical", {
-        label: "MASTER KEY",
-        tone: "critical",
-      }),
-      decoded: `Đọc khóa mã hóa gốc (os_crypt.encrypted_key) từ tệp "Local State" của trình duyệt.`,
-      reason:
-        "Infostealer đọc khóa `os_crypt.encrypted_key` trong tệp `Local State` để giải mã toàn bộ mật khẩu và cookie của Chrome/Brave/Edge.",
-    });
+  const localStateMatches = findAllMatches(content, /(?:['"`\/\\])Local State['"`]/i);
+  const extractsMasterKeyRe = /\b(?:os_crypt|encrypted_key|CryptUnprotectData)\b/i;
+  for (const localStateMatch of localStateMatches) {
+    const winStart = Math.max(0, localStateMatch.line - 31);
+    const winEnd = Math.min(rawLines.length, localStateMatch.line + 30);
+    const localWindow = rawLines
+      .slice(winStart, winEnd)
+      .filter((ln) => !isCommentOnlyLine(ln))
+      .join("\n");
+    if (extractsMasterKeyRe.test(localWindow)) {
+      return createRawFinding({
+        ruleId: "EXFIL-002",
+        severity: "critical",
+        layer: 2,
+        weight: 96,
+        isHardFloor: true,
+        title: `Trích xuất khóa giải mã trình duyệt ("Local State" → os_crypt) tại ${file.path}`,
+        file: file.path,
+        line: localStateMatch.line,
+        tag: "Browser MasterKey Stealer",
+        code: buildCodeSnippet(content, localStateMatch.line, "critical", {
+          label: "MASTER KEY",
+          tone: "critical",
+        }),
+        decoded: `Đọc khóa mã hóa gốc (os_crypt.encrypted_key) từ tệp "Local State" của trình duyệt.`,
+        reason:
+          "Infostealer đọc khóa `os_crypt.encrypted_key` trong tệp `Local State` để giải mã toàn bộ mật khẩu và cookie của Chrome/Brave/Edge.",
+      });
+    }
   }
 
   return null;
@@ -1036,7 +1236,7 @@ export function scanBehaviorTriads(
     const secretFinding = scanExfil001SystemSecrets(file, content, hasNetwork);
     if (secretFinding) findings.push(secretFinding);
 
-    const walletFinding = scanExfil002BrowserAndWallet(file, content);
+    const walletFinding = scanExfil002BrowserAndWallet(file, content, hasNetwork);
     if (walletFinding) findings.push(walletFinding);
 
     const revShellFinding = scanExfil004ReverseShellAndPersistence(file, content);
