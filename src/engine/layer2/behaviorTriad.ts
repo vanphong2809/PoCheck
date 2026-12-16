@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { ScanSettings } from "@/types/scan";
 import {
   buildCodeSnippet,
@@ -101,7 +102,6 @@ function maskStandaloneDocstrings(content: string): string {
 }
 
 function findAllMatches(
-<<<<<<< HEAD
   content: string,
   regex: RegExp,
   skipComments = true
@@ -180,7 +180,9 @@ function findRealDynamicExecSinks(
   content: string
 ): Array<{ match: RegExpExecArray; line: number; lineText: string }> {
   const ext = path.extname(file.path).toLowerCase();
-  const isJsTs = /\.(?:[cm]?[jt]sx?)$/.test(ext);
+  const isJsTs =
+    /\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/.test(ext) ||
+    /^#![^\r\n]*\b(?:node|deno|bun|ts-node|tsx)\b/.test(content);
   const hasNodeChildProcess = isJsTs && /\bchild_process\b/.test(content);
 
   const candidateRe =
@@ -258,38 +260,6 @@ function findRealPayloadDecoders(
   }
 
   return results;
-=======
-  content: string,
-  regex: RegExp,
-  skipComments = true
-): Array<{ match: RegExpExecArray; line: number; lineText: string }> {
-  const searchTarget = skipComments ? maskStandaloneDocstrings(content) : content;
-  const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
-  const re = new RegExp(regex.source, flags);
-  const lines = content.split(/\r?\n/);
-  const results: Array<{ match: RegExpExecArray; line: number; lineText: string }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(searchTarget)) !== null) {
-    const line = getLineNumberAtIndex(searchTarget, m.index);
-    const lineText = lines[line - 1] ?? "";
-    if (m[0].length === 0) re.lastIndex++;
-    if (skipComments && isCommentOnlyLine(lineText)) {
-      continue;
-    }
-    results.push({ match: m, line, lineText });
-    if (results.length >= 64) break;
-  }
-  return results;
-}
-
-function findFirstMatch(
-  content: string,
-  regex: RegExp,
-  skipComments = true
-): { match: RegExpExecArray; line: number; lineText: string } | null {
-  const all = findAllMatches(content, regex, skipComments);
-  return all[0] ?? null;
->>>>>>> 293370d (update)
 }
 
 /**
@@ -504,11 +474,9 @@ function scanExfil001SystemSecrets(
   }
 
   // 1B. macOS `security find-generic-password` / `find-internet-password`:
-  //     Iterate ALL occurrences in the file so a benign check at top cannot mask a stealer call lower down!
-  const macSecMatches = findAllMatches(
-    content,
-    /find-(?:generic|internet)-password/i
-  );
+  //     - Without `-w` or `-g`, macOS `security` ONLY checks item existence (never outputs secret) -> 0 points!
+  //     - Iterates ALL occurrences in the file so a benign check at top cannot mask a stealer call lower down!
+  const macSecMatches = findAllMatches(content, /find-(?:generic|internet)-password/i);
   for (const macSecMatch of macSecMatches) {
     const localWindow = lines
       .slice(Math.max(0, macSecMatch.line - 6), Math.min(lines.length, macSecMatch.line + 12))
@@ -608,11 +576,11 @@ function scanExfil002BrowserAndWallet(
   const isTestSuite = isAutomatedTestSuiteFile(file.path, content);
 
   // 1. Known Crypto Wallet Chrome Extension IDs or local wallet paths
-  const walletMatch = findFirstMatch(
+  const walletMatches = findAllMatches(
     content,
     /\b(?:nkbihfbeogaeaoehlefnkodbefgpgknn|bfnaelmomeimhlpmgjnjophhpkkoljpa|hnfanknocfeofbddgcijnmhnfnkdnaad|ibnejdfjmmkpcnlpebklmnkoeoihofec|acmacodkjbdgmoleebolmdjonilkdbch|bhhhlbepdkbapadjdnnojkbgioiodbic|fhbohimaelbohpjbbldcngcnapndodjp)\b|\.config(?:\/|\\)solana(?:\/|\\)id\.json|exodus\.wallet|Electrum(?:\/|\\)wallets|Ethereum(?:\/|\\)keystore/i
   );
-  if (walletMatch) {
+  for (const walletMatch of walletMatches) {
     const isInertSafetyTest =
       isTestSuite && !hasNetwork && !FILE_READ_OR_EXEC_RE.test(codeWithoutComments);
     if (!isInertSafetyTest) {
@@ -808,8 +776,9 @@ function scanExfil003SinksAndC2(
     if (customDomains.length > 0) {
       const escaped = customDomains.map((d) => d.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
       const domainRe = new RegExp(`https?:\\/\\/(?:[a-z0-9-]+\\.)*(?:${escaped.join("|")})(?:[\\/"'\\s]|$)`, "i");
-      const domainMatch = findFirstMatch(content, domainRe);
-      if (domainMatch && !/(?:YOUR_|<id>|example\.com|placeholder)/i.test(domainMatch.lineText)) {
+      const domainMatches = findAllMatches(content, domainRe);
+      for (const domainMatch of domainMatches) {
+        if (/(?:YOUR_|<id>|example\.com|placeholder)/i.test(domainMatch.lineText)) continue;
         const isCritical = hasSecretOrEnvSource;
         results.push(
           createRawFinding({
@@ -830,6 +799,7 @@ function scanExfil003SinksAndC2(
               "Tên miền nhận webhook tạm, dịch vụ tunnel (ngrok/trycloudflare), paste raw hoặc domain nằm trong danh sách cảnh báo nhạy cảm được gắn cứng trong mã nguồn.",
           })
         );
+        break;
       }
     }
   }
@@ -936,30 +906,31 @@ function scanExfil004ReverseShellAndPersistence(
   ];
 
   for (const pat of reverseShellPatterns) {
-    const match = findFirstMatch(content, pat.re);
-    if (!match) continue;
-    // Python pty.spawn requires socket in the same file to avoid benign terminal wrapper FPs
-    if (pat.label === "PYTHON PTY SHELL" && !/\bsocket\b/.test(content)) {
-      continue;
+    const matches = findAllMatches(content, pat.re);
+    for (const match of matches) {
+      // Python pty.spawn requires socket in the same file to avoid benign terminal wrapper FPs
+      if (pat.label === "PYTHON PTY SHELL" && !/\bsocket\b/.test(content)) {
+        continue;
+      }
+      return createRawFinding({
+        ruleId: "EXFIL-004",
+        severity: "critical",
+        layer: 2,
+        weight: 98,
+        isHardFloor: true,
+        title: `Phát hiện Reverse Shell (${pat.label}) tại ${file.path}`,
+        file: file.path,
+        line: match.line,
+        tag: "Reverse Shell",
+        code: buildCodeSnippet(content, match.line, "critical", {
+          label: pat.label,
+          tone: "critical",
+        }),
+        decoded: `${pat.desc} (${match.match[0]})`,
+        reason:
+          "Reverse Shell trao toàn quyền điều khiển dòng lệnh (RCE tương tác) trên máy bạn cho kẻ tấn công từ xa.",
+      });
     }
-    return createRawFinding({
-      ruleId: "EXFIL-004",
-      severity: "critical",
-      layer: 2,
-      weight: 98,
-      isHardFloor: true,
-      title: `Phát hiện Reverse Shell (${pat.label}) tại ${file.path}`,
-      file: file.path,
-      line: match.line,
-      tag: "Reverse Shell",
-      code: buildCodeSnippet(content, match.line, "critical", {
-        label: pat.label,
-        tone: "critical",
-      }),
-      decoded: `${pat.desc} (${match.match[0]})`,
-      reason:
-        "Reverse Shell trao toàn quyền điều khiển dòng lệnh (RCE tương tác) trên máy bạn cho kẻ tấn công từ xa.",
-    });
   }
 
   // Node.js net.Socket piped to /bin/sh or cmd.exe
@@ -990,6 +961,7 @@ function scanExfil004ReverseShellAndPersistence(
   }
 
   // OS Persistence mechanisms (requires actual installation/write/activation primitives, not read-only uninstaller/test listings)
+  // Iterates ALL matches in the file so a dummy fixture path at top cannot mask a real malicious persistence write lower down.
   const persistencePatterns: Array<{
     re: RegExp;
     label: string;
@@ -1011,7 +983,7 @@ function scanExfil004ReverseShellAndPersistence(
         );
         const buildsPlistPayload =
           /\b(?:ProgramArguments|RunAtLoad|KeepAlive)\b/.test(fullContent) &&
-          /\b(?:writeFileSync|writeFile|write_text|open\s*\([^)\n]*['"]w|write\s*\(to:|curl\s+[^\n]*-o\b|cat\s*>>?)\b/i.test(
+          /(?:\b(?:writeFileSync|writeFile|write_text)\b|\bopen\s*\([^)\n]*['"]w|\bwrite\s*\(\s*to:|\bcurl\s+[^\n]*-o\b|\bcat\s*>>?)/i.test(
             fullContent
           );
         return hasLaunchctlLoad || buildsPlistPayload;
@@ -1129,7 +1101,7 @@ function scanExfil005BulkEnvDump(
   }
 
   // 2. Context-sensitive bulk env copies (Python dict(os.environ) / Go os.Environ())
-  //    Checks EVERY occurrence in the file!
+  //    Evaluates EVERY occurrence in the file so early subprocess env setup never masks a real exfil call!
   const contextualPatterns: Array<{ re: RegExp; desc: string }> = [
     {
       re: /\bdict\s*\(\s*os\.environ\s*\)/,

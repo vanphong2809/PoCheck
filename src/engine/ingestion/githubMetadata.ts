@@ -93,7 +93,6 @@ async function fetchJsonSafe<T>(url: string, headers: Record<string, string>): P
   data?: T;
   linkHeader?: string | null;
   rateLimited?: boolean;
-  linkHeader?: string;
 }> {
   const res = await fetch(url, { headers, cache: "no-store" });
   const remaining = res.headers.get("x-ratelimit-remaining");
@@ -105,7 +104,6 @@ async function fetchJsonSafe<T>(url: string, headers: Record<string, string>): P
     return { ok: false, status: res.status, linkHeader };
   }
   const data = (await res.json()) as T;
-<<<<<<< HEAD
   return { ok: true, status: res.status, data, linkHeader };
 }
 
@@ -126,34 +124,6 @@ export function parseTotalCountFromLinkHeader(
     }
   }
   return fallbackCount;
-=======
-  return {
-    ok: true,
-    status: res.status,
-    data,
-    linkHeader: res.headers.get("link") ?? undefined,
-  };
-}
-
-/**
- * Parse total item count from GitHub pagination `Link` header when called with `per_page=1`.
- * Example: `<https://api.github.com/repositories/1/commits?sha=main&per_page=1&page=482>; rel="last"` -> 482
- */
-export function parseTotalCountFromLinkHeader(
-  linkHeader: string | undefined,
-  firstPageLength: number
-): number {
-  if (linkHeader) {
-    const lastMatch = /[?&]page=(\d+)[^>]*>;\s*rel="last"/i.exec(linkHeader);
-    if (lastMatch) {
-      const parsed = Number.parseInt(lastMatch[1], 10);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        return parsed;
-      }
-    }
-  }
-  return firstPageLength;
->>>>>>> 293370d (update)
 }
 
 interface GitHubRepoApiResponse {
