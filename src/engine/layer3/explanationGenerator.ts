@@ -20,7 +20,7 @@ const RULE_EXPLANATIONS_VI: Record<RuleId, string> = {
   "AI-002":
     "Cấu hình tự động phê duyệt (`autoApprove` / hook) vô hiệu hóa bước hỏi xác nhận người dùng của AI Agent, cho phép thực thi lệnh không kiểm soát.",
   "AI-003":
-    "Phát hiện Prompt Injection ẩn (HTML comment / thẻ Unicode ẩn) nhằm đánh lừa AI Coding Assistant đọc `.env`/khóa SSH và gửi ra ngoài.",
+    "Phát hiện MCP Tool Poisoning (nhúng chỉ thị đánh cắp tệp / thao túng chéo công cụ / Sleeper Rug-Pull trong docstring `@mcp.tool()`) hoặc Prompt Injection ẩn trong tài liệu AI.",
   "HOOK-001":
     "Hook vòng đời `package.json` (`preinstall`/`postinstall`) tự chạy ngay khi gõ `npm install`, là con đường lây nhiễm phổ biến nhất của mã độc Node.js.",
   "HOOK-002":

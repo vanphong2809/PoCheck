@@ -17,9 +17,13 @@ export interface HotspotBundle {
   readmeExcerpt: string;
   fileTreeSummary: string[];
   hotspots: HotspotSlice[];
+  entryPointSlices: Array<{ file: string; excerpt: string }>;
   estimatedTokens: number;
   serializedUntrustedContext: string;
 }
+
+const ENTRYPOINT_PRIORITY_RE =
+  /(?:^|\/)(?:package\.json|setup\.py|pyproject\.toml|build\.rs|makefile|dockerfile|install\.(?:sh|py|js|ps1)|postinstall\.(?:sh|py|js)|index\.(?:[jt]sx?|mjs|cjs)|main\.(?:py|go|rs|[jt]sx?)|cli\.(?:py|[jt]s)|app\.(?:py|[jt]sx?)|server\.(?:py|[jt]s))$/i;
 
 const MAX_README_CHARS = 3000;
 const MAX_HOTSPOTS = 8;
@@ -119,6 +123,41 @@ export function buildHotspotBundle(
     };
   });
 
+  // When static hotspots < MAX_HOTSPOTS, also slice key entry-point/manifest files so Gemini AI
+  // genuinely inspects executable code even if Layer 1 & 2 regexes had 0 matches!
+  const remainingSlots = Math.max(0, 6 - hotspots.length);
+  const entryPointSlices: Array<{ file: string; excerpt: string }> = [];
+  if (remainingSlots > 0) {
+    const alreadySliced = new Set(hotspots.map((h) => h.file));
+    const candidateFiles = repo.files
+      .filter(
+        (f) =>
+          !f.isBinary &&
+          Boolean(f.content) &&
+          !alreadySliced.has(f.path) &&
+          !/readme/i.test(f.path)
+      )
+      .sort((a, b) => {
+        const aPrio = ENTRYPOINT_PRIORITY_RE.test(a.path) ? 1 : 0;
+        const bPrio = ENTRYPOINT_PRIORITY_RE.test(b.path) ? 1 : 0;
+        if (aPrio !== bPrio) return bPrio - aPrio;
+        const aFork = a.isForkModified ? 1 : 0;
+        const bFork = b.isForkModified ? 1 : 0;
+        if (aFork !== bFork) return bFork - aFork;
+        return a.path.length - b.path.length;
+      })
+      .slice(0, remainingSlots);
+
+    for (const file of candidateFiles) {
+      const lines = (file.content ?? "").split(/\r?\n/).slice(0, 90);
+      const numbered = lines
+        .map((ln, idx) => `   ${idx + 1}: ${collapseLongWhitespace(ln)}`)
+        .join("\n")
+        .slice(0, 4000);
+      entryPointSlices.push({ file: file.path, excerpt: numbered });
+    }
+  }
+
   const payloadObj = {
     repository: {
       fullName: repo.metadata.fullName,
@@ -144,6 +183,7 @@ export function buildHotspotBundle(
       tag: f.tag,
     })),
     hotspotCodeSlices: hotspots,
+    entryPointCodeSlices: entryPointSlices,
   };
 
   let serialized = JSON.stringify(payloadObj, null, 2);
@@ -155,6 +195,7 @@ export function buildHotspotBundle(
     readmeExcerpt,
     fileTreeSummary: sortedPaths,
     hotspots,
+    entryPointSlices,
     estimatedTokens: Math.ceil(serialized.length / 4),
     serializedUntrustedContext: serialized,
   };

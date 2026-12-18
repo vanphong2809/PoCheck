@@ -12,6 +12,7 @@ export interface AdjudicationDispatchResult {
   modelLabel: string;
   usedFallback: boolean;
   fallbackReason?: string;
+  extraRawFindings?: RawFinding[];
 }
 
 /**
@@ -36,13 +37,31 @@ export async function adjudicateFindings(
   }
 
   const activeLabel = getActiveModelLabel(settings);
+  let resolvedModelId: string | undefined;
+  let extraRawFindings: RawFinding[] = [];
 
   try {
-    const adjudication = await runGeminiAdjudication(repo, rawFindings, settings, options);
+    const adjudication = await runGeminiAdjudication(repo, rawFindings, settings, {
+      ...options,
+      onResolvedModel: (actualId, cascadedFrom) => {
+        resolvedModelId = actualId;
+        options.onResolvedModel?.(actualId, cascadedFrom);
+      },
+      onDiscoveredFindings: (discovered) => {
+        extraRawFindings = discovered;
+        options.onDiscoveredFindings?.(discovered);
+      },
+    });
+    const displayLabel =
+      resolvedModelId && !activeLabel.toLowerCase().includes(resolvedModelId.toLowerCase())
+        ? `${activeLabel} (${resolvedModelId})`
+        : activeLabel;
+
     return {
       adjudication,
-      modelLabel: activeLabel,
+      modelLabel: displayLabel,
       usedFallback: false,
+      extraRawFindings,
     };
   } catch (err) {
     const reason =

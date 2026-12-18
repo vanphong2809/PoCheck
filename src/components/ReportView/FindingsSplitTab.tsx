@@ -6,6 +6,7 @@ import type { Finding, RiskSeverity, ScanLayer } from "@/types/scan";
 
 interface FindingsSplitTabProps {
   findings: Finding[];
+  usedAiFallback?: boolean;
 }
 
 export interface XRaySegment {
@@ -134,7 +135,7 @@ export function tokenizeCodeLineForXRay(line: string): XRaySegment[] {
   return segments;
 }
 
-export function FindingsSplitTab({ findings }: FindingsSplitTabProps) {
+export function FindingsSplitTab({ findings, usedAiFallback = false }: FindingsSplitTabProps) {
   const [severityFilter, setSeverityFilter] = useState<string>("all");
   const [layerFilter, setLayerFilter] = useState<string>("all");
   const [xrayEnabled, setXrayEnabled] = useState<boolean>(true);
@@ -359,7 +360,9 @@ export function FindingsSplitTab({ findings }: FindingsSplitTabProps) {
                     <>
                       <Code2 className="w-4 h-4 text-sky-400" />
                       <span className="text-sky-300">
-                        Code Engine Giải mã &amp; Phân tích (AI: Tắt)
+                        {usedAiFallback
+                          ? "Code Engine Giải mã & Phân tích (AI Fallback)"
+                          : "Code Engine Giải mã & Phân tích (AI: Tắt)"}
                       </span>
                     </>
                   )}

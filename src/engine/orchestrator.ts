@@ -305,6 +305,16 @@ export async function runScanOnVirtualRepo(
       text: `[L3-CODE] Không gọi được Gemini AI (${dispatch.fallbackReason}) -> Tự động chuyển tiếp sang Deterministic Code Engine (${layer3Ms} ms)!`,
       tone: "warn",
     });
+  } else if (dispatch.adjudication.adjudicatorMode === "gemini-ai") {
+    emit({
+      type: "log",
+      text: `[L3-GEMINI] Thẩm định AI thành công với ${dispatch.modelLabel} (${layer3Ms} ms)${
+        dispatch.extraRawFindings && dispatch.extraRawFindings.length > 0
+          ? ` • Phát hiện thêm ${dispatch.extraRawFindings.length} nghi vấn chiều sâu từ code!`
+          : ""
+      }`,
+      tone: "success",
+    });
   }
 
   emit({ type: "layer", layer: 3, status: "done" });
@@ -313,7 +323,11 @@ export async function runScanOnVirtualRepo(
   // ------------------------------------------------------------------
   // SCORING & REPORT ASSEMBLY
   // ------------------------------------------------------------------
-  const scored = computeRiskScore(allRawFindings, dispatch.adjudication);
+  const combinedRawFindings: RawFinding[] = [
+    ...allRawFindings,
+    ...(dispatch.extraRawFindings ?? []),
+  ];
+  const scored = computeRiskScore(combinedRawFindings, dispatch.adjudication);
   const tree = buildFileTreeItems(repo, scored.findings);
   const suspiciousFilesCount = tree.filter((t) => t.status !== "clean").length;
 

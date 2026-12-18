@@ -7,17 +7,22 @@ export const GEMINI_MODEL_OPTIONS = [
   {
     value: "Gemini Neon",
     apiModelId: "gemini-2.5-pro",
-    label: "Gemini Neon (Mặc định — Suy luận sâu & Chính xác)",
+    label: "Gemini Neon (Tự động ưu tiên Pro → Flash nếu hết Quota)",
   },
   {
     value: "Gemini 2.5 Flash",
     apiModelId: "gemini-2.5-flash",
-    label: "Gemini 2.5 Flash (Nhanh & Tiết kiệm token)",
+    label: "Gemini 2.5 Flash (Nhanh & Tương thích tốt Free Tier)",
   },
   {
     value: "Gemini 2.5 Pro",
     apiModelId: "gemini-2.5-pro",
     label: "Gemini 2.5 Pro (Phân tích chuyên sâu)",
+  },
+  {
+    value: "Gemini 2.0 Flash",
+    apiModelId: "gemini-2.0-flash",
+    label: "Gemini 2.0 Flash (Dự phòng tốc độ cao)",
   },
   {
     value: "Custom Model",
@@ -55,7 +60,14 @@ export function getActiveApiModelId(settings: ScanSettings): string {
     return settings.customGeminiModel.trim();
   }
   const matched = GEMINI_MODEL_OPTIONS.find((opt) => opt.value === settings.geminiModel);
-  return matched?.apiModelId || "gemini-2.5-pro";
+  if (matched?.apiModelId) {
+    return matched.apiModelId;
+  }
+  const trimmed = (settings.geminiModel || "").trim().replace(/^models\//, "");
+  if (trimmed.startsWith("gemini-")) {
+    return trimmed;
+  }
+  return "gemini-2.5-pro";
 }
 
 export function getSeverityMeta(level: RiskSeverity) {

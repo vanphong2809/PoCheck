@@ -2,6 +2,7 @@
 
 import React, { useRef, useState } from "react";
 import {
+  AlertTriangle,
   ChevronDown,
   Code2,
   Cpu,
@@ -10,6 +11,7 @@ import {
   GitBranch,
   Github,
   History,
+  KeyRound,
   ScanSearch,
   Settings2,
   Sparkles,
@@ -17,7 +19,11 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
-import { getActiveModelLabel, getSeverityMeta } from "@/config/defaultRulesConfig";
+import {
+  GEMINI_MODEL_OPTIONS,
+  getActiveModelLabel,
+  getSeverityMeta,
+} from "@/config/defaultRulesConfig";
 import type { DemoPresetKey } from "@/data/demoReports";
 import type { ScanHistoryItem, ScanReport, ScanSettings } from "@/types/scan";
 
@@ -366,6 +372,9 @@ export function ScannerView({
             >
               <Cpu className="w-3.5 h-3.5" />
               <span>Quét Sâu 3 Lớp + Gemini AI</span>
+              {settings.aiEnabled && !settings.geminiApiKey.trim() && (
+                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+              )}
             </button>
           </div>
 
@@ -383,6 +392,46 @@ export function ScannerView({
             />
           </button>
         </div>
+
+        {/* Inline Gemini API Key Prompt whenever AI is ON but no API key is stored in this browser */}
+        {settings.aiEnabled && !settings.geminiApiKey.trim() && (
+          <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 space-y-2.5 fade-in">
+            <div className="flex items-start gap-2.5 text-xs text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <p className="leading-relaxed">
+                <strong>Chưa nhập Gemini API Key trên trình duyệt này:</strong> Nếu quét ngay bây giờ,
+                hệ thống sẽ tự động chuyển về <strong>Chế độ Thuần Code</strong>. Hãy dán nhanh khóa{" "}
+                <code className="font-mono text-amber-100">AIzaSy...</code> bên dưới để kích hoạt AI
+                thẩm định thật sự:
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <div className="relative flex-1">
+                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-amber-300/80">
+                  <KeyRound className="w-3.5 h-3.5" />
+                </div>
+                <input
+                  type="password"
+                  value={settings.geminiApiKey}
+                  onChange={(e) => onUpdateSettings({ geminiApiKey: e.target.value })}
+                  placeholder="Dán Gemini API Key (AIzaSy...) — chỉ lưu cục bộ trong trình duyệt"
+                  className="w-full pl-9 pr-3 py-2 bg-obsidian border border-amber-500/40 rounded-lg text-xs font-mono text-white placeholder-gray-500 focus:outline-none focus:border-blue-400"
+                />
+              </div>
+              <select
+                value={settings.geminiModel}
+                onChange={(e) => onUpdateSettings({ geminiModel: e.target.value })}
+                className="sm:w-64 px-3 py-2 bg-obsidian border border-borderSubtle rounded-lg text-xs font-mono text-gray-200 focus:outline-none focus:border-blue-500"
+              >
+                {GEMINI_MODEL_OPTIONS.filter((o) => o.value !== "Custom Model").map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.value}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
 
         {/* Collapsible Advanced Panel */}
         {showAdvanced && (

@@ -100,7 +100,9 @@ export function buildFullMarkdownReport(report: ScanReport): string {
   const modeText =
     report.adjudicatorMode === "gemini-ai"
       ? `Gemini AI (${report.aiSummary.modelLabel})`
-      : "Deterministic Code Engine (AI: Tắt)";
+      : report.telemetry?.usedAiFallback
+        ? `Deterministic Code Engine (AI Fallback — ${report.telemetry.aiFallbackReason ?? "chưa kết nối Gemini"})`
+        : "Deterministic Code Engine (AI: Tắt)";
 
   const lines: string[] = [
     `# Báo cáo Kiểm toán Bảo mật PoCheck: \`${report.repo}\``,

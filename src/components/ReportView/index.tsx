@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   Box,
   Bug,
@@ -23,6 +24,7 @@ import { SandboxExportTab } from "./SandboxExportTab";
 interface ReportViewProps {
   report: ScanReport;
   onBackToScanner: () => void;
+  onOpenSettings?: () => void;
   onSwitchDemoReport: (key: DemoPresetKey) => void;
   onNotify: (msg: string, tone?: "success" | "info") => void;
 }
@@ -30,12 +32,14 @@ interface ReportViewProps {
 export function ReportView({
   report,
   onBackToScanner,
+  onOpenSettings,
   onSwitchDemoReport,
   onNotify,
 }: ReportViewProps) {
   const [activeTab, setActiveTab] = useState<ReportTabName>("findings");
   const meta = getSeverityMeta(report.level);
   const isAiMode = report.adjudicatorMode === "gemini-ai";
+  const usedAiFallback = Boolean(report.telemetry?.usedAiFallback);
   const isDemoReport = report.id.startsWith("demo-");
 
   const tabBtnClass = (tab: ReportTabName) =>
@@ -102,6 +106,35 @@ export function ReportView({
         </div>
       )}
 
+      {usedAiFallback && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-semibold text-amber-100">
+                Gemini AI chưa chạy ở phiên này — Hệ thống đã tự động chuyển sang Code Engine cục bộ
+              </p>
+              <p className="text-amber-200/90">
+                Nguyên nhân:{" "}
+                <span className="font-mono text-amber-100">
+                  {report.telemetry?.aiFallbackReason ??
+                    "Không kết nối được Gemini API hoặc chưa nhập API Key."}
+                </span>
+              </p>
+            </div>
+          </div>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-semibold transition-colors shrink-0"
+            >
+              Cấu hình &amp; Kiểm tra Key →
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Verdict Banner */}
       <div
         className={`rounded-2xl p-5 sm:p-6 border ${meta.borderClass} bg-surface/90 shadow-xl space-y-4`}
@@ -127,10 +160,16 @@ export function ReportView({
                 className={`text-xs font-mono px-2 py-1 rounded-md border ${
                   isAiMode
                     ? "bg-blue-500/10 text-blue-300 border-blue-500/30"
-                    : "bg-sky-500/10 text-sky-300 border-sky-500/30"
+                    : usedAiFallback
+                      ? "bg-amber-500/10 text-amber-300 border-amber-500/30"
+                      : "bg-sky-500/10 text-sky-300 border-sky-500/30"
                 }`}
               >
-                {isAiMode ? `AI: ${report.aiSummary.modelLabel}` : "Thuần Code (AI: Tắt)"}
+                {isAiMode
+                  ? `AI: ${report.aiSummary.modelLabel}`
+                  : usedAiFallback
+                    ? "Code Engine (AI Fallback)"
+                    : "Thuần Code (AI: Tắt)"}
               </span>
             </div>
             <h1 className="text-xl sm:text-2xl font-bold text-white font-mono">
@@ -269,7 +308,9 @@ export function ReportView({
             <h2 className="text-sm font-bold text-white">
               {isAiMode
                 ? `Phân tích ngữ cảnh từ ${report.aiSummary.modelLabel}`
-                : "Phân tích & Đối chiếu tự động bằng Code Engine (AI: Tắt)"}
+                : usedAiFallback
+                  ? "Phân tích & Đối chiếu bằng Code Engine (Do Gemini AI chưa kết nối)"
+                  : "Phân tích & Đối chiếu tự động bằng Code Engine (AI: Tắt)"}
             </h2>
           </div>
 
@@ -339,7 +380,9 @@ export function ReportView({
       </div>
 
       {/* Active Sub-Tab Content */}
-      {activeTab === "findings" && <FindingsSplitTab findings={report.findings} />}
+      {activeTab === "findings" && (
+        <FindingsSplitTab findings={report.findings} usedAiFallback={usedAiFallback} />
+      )}
       {activeTab === "tree" && <FileTreeTab tree={report.tree} />}
       {activeTab === "deps" && <DependenciesTab deps={report.deps} />}
       {activeTab === "sandbox" && (

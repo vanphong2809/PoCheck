@@ -15,6 +15,7 @@ import {
 import {
   DEFAULT_SCAN_SETTINGS,
   GEMINI_MODEL_OPTIONS,
+  getActiveApiModelId,
 } from "@/config/defaultRulesConfig";
 import type { ScanSettings } from "@/types/scan";
 
@@ -30,6 +31,7 @@ export function SettingsView({
   onSaveSettings,
 }: SettingsViewProps) {
   const [testingKey, setTestingKey] = useState(false);
+  const [liveModels, setLiveModels] = useState<Array<{ id: string; displayName: string }>>([]);
   const [keyTestStatus, setKeyTestStatus] = useState<{
     ok: boolean;
     message: string;
@@ -47,13 +49,25 @@ export function SettingsView({
       const res = await fetch("/api/models", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ apiKey: settings.geminiApiKey }),
+        body: JSON.stringify({
+          apiKey: settings.geminiApiKey,
+          testModelId: getActiveApiModelId(settings),
+          allowNeonCascade: settings.geminiModel === "Gemini Neon" || !settings.geminiModel,
+        }),
       });
-      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      const data = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        models?: Array<{ id: string; displayName: string }>;
+      };
+      if (Array.isArray(data.models) && data.models.length > 0) {
+        setLiveModels(data.models);
+      }
       if (res.ok && data.ok) {
         setKeyTestStatus({
           ok: true,
-          message: data.message ?? "Kết nối Gemini API thành công!",
+          message: data.message ?? "Kết nối & gọi thử Gemini AI thành công!",
         });
       } else {
         setKeyTestStatus({
@@ -200,11 +214,28 @@ export function SettingsView({
                 onChange={(e) => onUpdateSettings({ geminiModel: e.target.value })}
                 className="w-full px-3.5 py-2.5 bg-obsidian border border-borderSubtle rounded-xl text-xs font-mono text-white focus:outline-none focus:border-blue-500"
               >
-                {GEMINI_MODEL_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
+                <optgroup label="Preset khuyên dùng">
+                  {GEMINI_MODEL_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </optgroup>
+                {(liveModels.length > 0 ||
+                  (settings.geminiModel.startsWith("gemini-") &&
+                    !GEMINI_MODEL_OPTIONS.some((o) => o.value === settings.geminiModel))) && (
+                  <optgroup label="Model trực tiếp từ API Key của bạn">
+                    {settings.geminiModel.startsWith("gemini-") &&
+                      !liveModels.some((m) => m.id === settings.geminiModel) && (
+                        <option value={settings.geminiModel}>{settings.geminiModel}</option>
+                      )}
+                    {liveModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.id} — {m.displayName}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
             </div>
           </div>

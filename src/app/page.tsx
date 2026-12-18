@@ -535,6 +535,7 @@ export default function HomePage() {
           <ReportView
             report={activeReport}
             onBackToScanner={() => handleNavigate("scanner")}
+            onOpenSettings={() => handleNavigate("settings")}
             onSwitchDemoReport={handleSwitchDemoReport}
             onNotify={showToast}
           />
